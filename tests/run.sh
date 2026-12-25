@@ -83,9 +83,10 @@ expect_eq   "missing END_PEER leaves file unchanged" "$(cat "$SERVER_CONFIG")" "
 
 # --- firewall rules and hooks
 WG_INTERFACE=wg0 WG_PORT=51820 WG_SUBNET=10.66.66.0/24 WG_OUT_INTERFACE=ens3 WG_ENCRYPTED_DNS=0
-expect_eq "4 rules without encrypted DNS" "$(firewall_rules | wc -l)" "4"
+USERS_DIR="$TMP/no-users"
+expect_eq "6 rules without encrypted DNS" "$(firewall_rules | wc -l)" "6"
 WG_ENCRYPTED_DNS=1
-expect_eq "6 rules with encrypted DNS" "$(firewall_rules | wc -l)" "6"
+expect_eq "8 rules with encrypted DNS" "$(firewall_rules | wc -l)" "8"
 hooks=$(hook_lines)
 expect_eq "PostUp opens the UDP port" \
     "$(grep -c 'iptables -w -t filter -I INPUT -p udp --dport 51820 -j ACCEPT' <<< "$hooks")" "1"
@@ -160,7 +161,7 @@ allowed() { grep '^AllowedIPs' "$TMP/base/users/$1/$1.conf"; }
 mkdir -p "$TMP/base/users"
 echo SERVERKEY > "$TMP/base/server-public.key"
 touch "$TMP/base/settings.conf" "$TMP/forward.conf"
-printf '[Interface]\n' > "$TMP/server.conf"
+printf '[Interface]\nPostUp = old\nPostDown = old\n' > "$TMP/server.conf"
 
 sandbox 'cmd_add dave' >/dev/null
 expect_eq "add defaults to full without a terminal" "$(allowed dave)" "AllowedIPs = 0.0.0.0/0, ::/0"
@@ -178,6 +179,33 @@ sed -i 's|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0|' "$TMP/base/users/dave/dave.conf
 expect_eq "qr keeps the IPv6 note for old profiles" "$(sandbox 'cmd_qr dave' | grep -c 'predates')" "1"
 sandbox 'cmd_dns 9.9.9.9' >/dev/null
 expect_eq "dns changes keep the split tunnel" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
+
+# dave has 10.66.66.2 and erin 10.66.66.3; neither was made reachable.
+hook_accepts() { grep '^PostUp' "$TMP/server.conf" | grep -c -- "-I FORWARD -i %i -o %i -d $1/32 -j ACCEPT"; }
+expect_eq "clients are not reachable by default" "$(hook_accepts 10.66.66.3)" "0"
+expect_eq "client traffic is rejected by default" \
+    "$(grep '^PostUp' "$TMP/server.conf" | grep -c -- '-I FORWARD -i %i -o %i -j REJECT')" "1"
+sandbox 'cmd_add heidi --reachable yes' >/dev/null
+expect_eq "add --reachable yes opens only that address" "$(hook_accepts 10.66.66.4) $(hook_accepts 10.66.66.3)" "1 0"
+expect_eq "the REJECT is inserted before the exceptions" \
+    "$(USERS_DIR="$TMP/base/users" client_firewall_rules | sed -n '1p;$p' | tr '\n' '|')" \
+    "filter I FORWARD -i %i -o %i -j REJECT|filter I FORWARD -i %i -o %i -d 10.66.66.4/32 -j ACCEPT|"
+sandbox 'cmd_delete heidi' >/dev/null
+expect_eq "delete closes the address again" "$(hook_accepts 10.66.66.4)" "0"
+expect_fail "add rejects a bad reachable value" sandbox 'cmd_add ivan --reachable maybe'
+expect_fail "add fails when a firewall rule fails" \
+    sandbox 'iptables() { return 1; }; cmd_add ivan --reachable yes'
+expect_eq "a failed add closes the address again" "$(hook_accepts 10.66.66.4) $(ls -d "$TMP/base/users/ivan" 2>/dev/null)" "0 "
+
+# A full subnet of reachable clients still fits in the hooks.
+mkdir -p "$TMP/many"
+for i in {2..254}; do
+    mkdir "$TMP/many/u$i"; echo "10.66.66.$i" > "$TMP/many/u$i/ip"; : > "$TMP/many/u$i/reachable"
+done
+cp "$TMP/server.conf" "$SERVER_CONFIG"
+( USERS_DIR="$TMP/many"; write_hooks ) >/dev/null 2>&1
+expect_eq "253 reachable clients" "$(grep '^PostUp' "$SERVER_CONFIG" | grep -o -- '-I FORWARD -i %i -o %i -d ' | wc -l)" "253"
+rm -rf "$TMP/many"
 
 expect_fail "uninstall needs --yes without a terminal" sandbox 'WG_UP=0; cmd_uninstall'
 expect_fail "uninstall stops if the interface stays up" sandbox 'cmd_uninstall --yes'

@@ -23,6 +23,7 @@ FORWARD_SYSCTL="/etc/sysctl.d/99-wireguard-forward.conf"
 LOCK_HELD=0
 PENDING_USER=""
 PENDING_KEY=""
+PENDING_IP=""
 
 die() {
     printf 'Error: %s\n' "$*" >&2
@@ -41,6 +42,10 @@ cleanup() {
             ( remove_peer_block "$PENDING_USER" ) || true
         fi
         rm -rf -- "${USERS_DIR:?}/$PENDING_USER"
+        if [[ -n $PENDING_IP ]]; then
+            apply_firewall_rules delete < <(reachable_rule "$PENDING_IP")
+            ( write_hooks ) || true
+        fi
         printf 'Rolled back the partly added user %s.\n' "$PENDING_USER" >&2
     fi
     if (( LOCK_HELD )); then
@@ -251,6 +256,24 @@ firewall_rules() {
     if (( WG_ENCRYPTED_DNS )); then
         dns_firewall_rules
     fi
+    client_firewall_rules
+}
+
+# Traffic between clients. Each rule is inserted above the previous one, so the
+# REJECT comes first here and ends up below the exceptions.
+client_firewall_rules() {
+    local user_dir
+    printf '%s\n' \
+        "filter I FORWARD -i %i -o %i -j REJECT" \
+        "filter I FORWARD -i %i -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    for user_dir in "$USERS_DIR"/*; do
+        [[ -e $user_dir/reachable && -r $user_dir/ip ]] || continue
+        reachable_rule "$(<"$user_dir/ip")"
+    done
+}
+
+reachable_rule() {
+    printf 'filter I FORWARD -i %%i -o %%i -d %s/32 -j ACCEPT\n' "$1"
 }
 
 dns_firewall_rules() {
@@ -616,13 +639,18 @@ cmd_add() {
     load_state
     acquire_lock
 
-    local username="" tunnel="" allowed_ips
+    local username="" tunnel="" reachable="" allowed_ips
     while (( $# )); do
         case $1 in
             --tunnel)
                 [[ $# -ge 2 ]] || die "--tunnel requires a value: full or split."
                 tunnel=$2
                 [[ -n $tunnel ]] || die "Tunnel type must be full or split."
+                shift 2
+                ;;
+            --reachable)
+                [[ $# -ge 2 && -n $2 ]] || die "--reachable requires a value: yes or no."
+                reachable=$2
                 shift 2
                 ;;
             -*)
@@ -635,7 +663,7 @@ cmd_add() {
                 ;;
         esac
     done
-    [[ -n $username ]] || die "Usage: sudo $PROGRAM add <username> [--tunnel full|split]"
+    [[ -n $username ]] || die "Usage: sudo $PROGRAM add <username> [--tunnel full|split] [--reachable yes|no]"
     validate_username "$username"
     [[ ! -e $USERS_DIR/$username ]] || die "User already exists: $username"
     interface_is_up || die "WireGuard interface $WG_INTERFACE is down."
@@ -648,6 +676,12 @@ cmd_add() {
     fi
     tunnel=${tunnel:-full}
     allowed_ips=$(client_allowed_ips "$tunnel")
+
+    if [[ -z $reachable && -t 0 ]]; then
+        read -r -p "Can other VPN clients connect to this device? yes or no [no]: " reachable
+    fi
+    reachable=${reachable:-no}
+    [[ $reachable == yes || $reachable == no ]] || die "Reachable must be yes or no."
 
     local ip user_dir private_key public_key psk server_public
     ip=$(find_free_ip) || die "No free client addresses remain in $WG_SUBNET."
@@ -686,10 +720,18 @@ CLIENT
     wg set "$WG_INTERFACE" peer "$public_key" preshared-key "$user_dir/preshared.key" allowed-ips "$ip/32"
     append_peer_block "$username" "$public_key" "$psk" "$ip"
     generate_qr_png "$username"
+
+    if [[ $reachable == yes ]]; then
+        : > "$user_dir/reachable"
+    fi
+    PENDING_IP=$ip
+    write_hooks
+    apply_firewall_rules add < <(client_firewall_rules)
     PENDING_USER=""
     PENDING_KEY=""
+    PENDING_IP=""
 
-    info "Added user '$username' with address $ip ($tunnel tunnel)."
+    info "Added user '$username' with address $ip ($tunnel tunnel, reachable by other clients: $reachable)."
     show_qr "$username"
 }
 
@@ -710,6 +752,12 @@ cmd_delete() {
     remove_peer_block "$username"
     if interface_is_up; then
         wg set "$WG_INTERFACE" peer "$public_key" remove
+    fi
+    if [[ -e $user_dir/reachable ]]; then
+        # The address is reused, so the next client must not inherit this rule.
+        apply_firewall_rules delete < <(reachable_rule "$(<"$user_dir/ip")")
+        rm -f -- "$user_dir/reachable"
+        write_hooks
     fi
     rm -rf -- "$user_dir"
 
@@ -1202,7 +1250,7 @@ $PROGRAM $VERSION - WireGuard server and user manager
 
 Usage:
   sudo $PROGRAM install --endpoint <host-or-ip> [options]
-  sudo $PROGRAM add <username> [--tunnel full|split]
+  sudo $PROGRAM add <username> [--tunnel full|split] [--reachable yes|no]
   sudo $PROGRAM delete <username>
   sudo $PROGRAM list
   sudo $PROGRAM traffic [username]
@@ -1227,6 +1275,8 @@ Install options:
 Add options:
   --tunnel full|split   full: all client traffic uses the VPN. split: only the tunnel
                         subnet does. Asked in a terminal; otherwise full.
+  --reachable yes|no    Whether other VPN clients can connect to this device. Asked in
+                        a terminal; otherwise no.
 
 Examples:
   sudo $PROGRAM install --endpoint vpn.example.com

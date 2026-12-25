@@ -77,7 +77,7 @@ check_not "encrypted-dns on again refuses"             "$WGM" encrypted-dns on
 
 # --- users and tunnel types
 check "add a full tunnel user"  "$WGM" add full --tunnel full
-check "add answers the prompt"  bash -c "printf 'split\n' | script -qec '$WGM add split' /dev/null"
+check "add answers the prompts"  bash -c "printf 'split\nyes\n' | script -qec '$WGM add split' /dev/null"
 check "full client connects"    add_client full 1
 check "split client connects"   add_client split 2
 check "full client reaches the server"         ip netns exec wgt-full ping -c 2 -W 3 10.66.66.1
@@ -86,6 +86,12 @@ check "full client sends internet traffic into the tunnel" route_dev full 1.1.1.
 check "split client sends internet traffic direct"         route_dev split 1.1.1.1 eth0
 check "split client sends subnet traffic into the tunnel"  route_dev split 10.66.66.1 split
 check "full client reaches the internet"       ip netns exec wgt-full curl -sS -m 15 -o /dev/null https://1.1.1.1
+# full is not reachable, split is. FORWARD accepts by default here, so the block is the script's own.
+check     "a client reaches a reachable client"   ip netns exec wgt-full ping -c 2 -W 3 10.66.66.3
+check_not "a client cannot reach an unreachable one" ip netns exec wgt-split ping -c 2 -W 2 10.66.66.2
+iptables -A FORWARD -j REJECT
+check     "reachable also works where FORWARD ends in REJECT" ip netns exec wgt-full ping -c 2 -W 3 10.66.66.3
+iptables -D FORWARD -j REJECT
 "$WGM" list > "$TMP/last" 2>&1
 check "list shows both users as active"        test "$(grep -c ' active ' "$TMP/last")" -eq 2
 check "traffic"                                "$WGM" traffic
@@ -98,7 +104,11 @@ iptables -D INPUT -p udp --dport 51820 -j ACCEPT
 check_not "doctor notices a missing rule"      "$WGM" doctor
 check     "repair-network"                     "$WGM" repair-network
 check     "doctor passes after repair"         "$WGM" doctor
+check     "reachable survives the restart"     iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
 check     "encrypted-dns off"                  "$WGM" encrypted-dns off
+check     "delete a reachable client"          "$WGM" delete split
+check_not "its address is closed again"        iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
+check     "add a reachable user for uninstall" "$WGM" add last --reachable yes
 
 # --- uninstall
 check_not "uninstall needs --yes without a terminal" bash -c "'$WGM' uninstall < /dev/null"

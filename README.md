@@ -39,11 +39,11 @@ sudo wg-manager install --endpoint vpn.example.com
 sudo wg-manager install --endpoint vpn.example.com --encrypted-dns
 
 # Add a user; prints a QR code you can scan with the WireGuard mobile app
-# (asks whether the user gets a full or split tunnel, see "Full and split tunnel")
+# (asks two questions, see "Full and split tunnel" and "Reaching other clients")
 sudo wg-manager add alice
 
-# The same without the question
-sudo wg-manager add bob --tunnel split
+# The same without the questions
+sudo wg-manager add bob --tunnel split --reachable yes
 
 # Show the QR code again later
 sudo wg-manager qr alice
@@ -66,7 +66,7 @@ Running `sudo wg-manager` with no arguments in a terminal opens a numbered menu 
 | Command | Aliases | What it does |
 |---|---|---|
 | `install --endpoint <host-or-ip> [options]` | | Install packages, create the server config and keys, enable forwarding, open the port in UFW or firewalld if one is active (and in iptables through the interface's `PostUp`), start `wg-quick@<interface>`. Refuses to run if it is already installed or if `/etc/wireguard/<interface>.conf` already exists. |
-| `add <username> [--tunnel full\|split]` | | Create keys, a pre-shared key and the next free address for a user, add the peer to the running interface and the config, write the client config and a QR PNG, print the QR code. Without `--tunnel` it asks in a terminal and uses `full` otherwise. |
+| `add <username> [--tunnel full\|split] [--reachable yes\|no]` | | Create keys, a pre-shared key and the next free address for a user, add the peer to the running interface and the config, write the client config and a QR PNG, print the QR code. Options left out are asked for in a terminal; otherwise they are `full` and `no`. |
 | `delete <username>` | `del`, `remove` | Remove the peer from the config and the running interface, then delete the user's directory. |
 | `list` | `users` | Users, tunnel addresses, status (`active` if the last handshake was within 180 seconds, else `inactive` or `never`) and last handshake. |
 | `traffic [username]` | | Received and sent bytes per user and totals. With a username, same as `traffic-user`. |
@@ -101,7 +101,7 @@ Usernames are 1 to 32 characters: letters, digits, `.`, `_` and `-`, starting wi
 | `/etc/wireguard/<interface>.conf` | Server config: server private key, firewall `PostUp`/`PostDown` rules, one `# BEGIN_PEER` / `# END_PEER` block per user |
 | `/etc/wireguard/wg-manager/settings.conf` | Saved install settings (interface, port, endpoint, subnet, DNS, outbound interface) |
 | `/etc/wireguard/wg-manager/server-public.key` | Server public key |
-| `/etc/wireguard/wg-manager/users/<name>/` | `private.key`, `public.key`, `preshared.key`, `ip`, `<name>.conf` (client config) and `<name>.png` (QR code) |
+| `/etc/wireguard/wg-manager/users/<name>/` | `private.key`, `public.key`, `preshared.key`, `ip`, `reachable` (only if other clients can reach it), `<name>.conf` (client config) and `<name>.png` (QR code) |
 | `/etc/unbound/wg-manager-<interface>.conf`, `/etc/systemd/system/wg-manager-dns-<interface>.service` | The encrypted DNS resolver, when it is on |
 | `/etc/sysctl.d/99-wireguard-forward.conf` | `net.ipv4.ip_forward = 1` |
 | `/run/wg-manager.lock` | Lock directory held while a command that changes state is running |
@@ -117,16 +117,26 @@ Traffic counters come from the kernel and reset when the interface is restarted 
 | Type | `AllowedIPs` | Effect |
 |---|---|---|
 | `full` (default) | `0.0.0.0/0, ::/0` | All traffic goes through the VPN. |
-| `split` | the tunnel subnet, `10.66.66.0/24` by default | Only traffic to the VPN server and other VPN clients goes through the tunnel. Everything else, IPv6 included, uses the device's normal connection. |
+| `split` | the tunnel subnet, `10.66.66.0/24` by default | Only traffic to the VPN server and to reachable VPN clients goes through the tunnel. Everything else, IPv6 included, uses the device's normal connection. |
 
 Things to know about `split`:
 
 - It covers the tunnel subnet only, not the server's LAN or VPC. To reach that as well, add its subnet to `AllowedIPs` in the profile.
-- Reaching other clients also depends on the server's FORWARD chain. The script adds no rule for client-to-client traffic, so it is blocked where that chain ends in REJECT, as on Oracle Cloud's Ubuntu images. The server itself is reachable either way.
 - The profile still has a `DNS` line, so the device uses those DNS servers for all names while connected. With the default `1.1.1.1, 1.0.0.1` the queries go out directly, not through the tunnel. Names that only the local network's DNS knows may not resolve; remove the `DNS` line on the device if that matters.
 - It is a client setting, not a restriction. The user can change `AllowedIPs` on the device and send all traffic through the server.
 
 To change an existing user, edit `AllowedIPs` in `/etc/wireguard/wg-manager/users/<name>/<name>.conf`, run `sudo wg-manager qr <name>` and re-import the profile.
+
+## Reaching other clients
+
+`add` also asks whether other VPN clients can connect to the new device (`--reachable yes|no`, default `no`). It works for full and split tunnels.
+
+- `yes`: any VPN client can open connections to this device, on every port. The device's own firewall still applies.
+- `no`: the server rejects connections that other clients open to it. The device can still connect to reachable clients and gets their replies.
+
+Unlike the tunnel type, this is enforced on the server, so users cannot change it. It does not affect traffic between a client and the server itself.
+
+To change an existing user, create or delete the empty file `/etc/wireguard/wg-manager/users/<name>/reachable` and run `sudo wg-manager repair-network` (it restarts the interface). No new profile is needed.
 
 ## IPv6
 
@@ -166,6 +176,8 @@ The resolver uses about 20 MB of RAM. `encrypted-dns off` stops and removes it a
 
 Replace the script with the new version. Settings and users are kept. From 1.2.0 the interface's `PostUp` also opens the UDP port in iptables; to get that on an existing install, run `sudo wg-manager repair-network` once (it restarts the interface, so connected clients reconnect).
 
+From 1.3.0 traffic between clients is rejected unless the receiving client is reachable, and existing users start as not reachable. This takes effect with the next `add` or `repair-network`; until then `doctor` reports the new rules as missing. If your clients talk to each other today, mark them first (see [Reaching other clients](#reaching-other-clients)).
+
 ## Uninstall
 
 ```sh
@@ -190,7 +202,7 @@ It leaves these in place:
 - Full tunnel profiles route `0.0.0.0/0, ::/0` through the tunnel. The server is IPv4-only, so IPv6 traffic from a connected client goes into the tunnel and is dropped there instead of leaving over the local network. See [IPv6](#ipv6).
 - Firewall changes made by the script:
   - `install` opens the UDP port with `ufw allow` or `firewall-cmd --permanent --add-port` if UFW or firewalld is active. The cloud provider's firewall (for example an Oracle Cloud security list) still has to allow it; the script cannot change that.
-  - `PostUp` inserts an INPUT rule for the UDP port and two FORWARD rules at the top of their chains (tunnel to internet, and established return traffic), and appends a MASQUERADE rule for the tunnel subnet. With encrypted DNS it also allows port 53 from the tunnel interface. `PostDown` removes them. The INPUT rule is what lets clients in on images whose INPUT chain ends in REJECT, such as Oracle Cloud's Ubuntu.
+  - `PostUp` inserts an INPUT rule for the UDP port and two FORWARD rules at the top of their chains (tunnel to internet, and established return traffic), and appends a MASQUERADE rule for the tunnel subnet. It also rejects traffic between clients, except to clients added as reachable. With encrypted DNS it also allows port 53 from the tunnel interface. `PostDown` removes them. The INPUT rule is what lets clients in on images whose INPUT chain ends in REJECT, such as Oracle Cloud's Ubuntu.
   - `net.ipv4.ip_forward` is set to 1 and persisted in `/etc/sysctl.d`.
 - Usernames are checked against a strict pattern before they are used in any path or config, so they cannot inject shell or config syntax.
 - Clients can reach other hosts the server can reach, including the server's LAN or VPC. Add your own FORWARD rules if they should not.
@@ -203,7 +215,7 @@ This table separates what has been run from what has only been read.
 |---|---|---|
 | Ubuntu 24.04, Oracle Cloud VM, kernel 6.17 | 1.1.1 runs the live `wg0`. 1.2.0 was installed there as a second instance (`wg9`, its own port and subnet) with `--encrypted-dns`, with a client in a network namespace on the same host connected through a veth pair. Checked: handshake, internet through NAT, DNS over UDP and TCP through the resolver, upstream traffic only on port 853, resolver not reachable from outside, `add` (including rollback after a failure), `delete`, `list`, `traffic`, `encrypted-dns off`/`on` with the interface up, `repair-network`, `doctor`, resolver surviving an interface restart, and a fresh `unbound` install leaving the distribution's `unbound.service` disabled. Removed afterwards; iptables matched the state before the test. | Pass. The client did not come in over the internet (the cloud security list only allows the live port), so the cloud firewall path was not part of this test. |
 | `tests/run.sh` | Validators, endpoint parsing, peer block removal, firewall rule and hook generation, and `add`, `qr`, `dns`, `doctor`, `encrypted-dns` and `uninstall` with system commands replaced. Runs in CI. | Pass |
-| `tests/integration.sh`, Ubuntu 24.04 container with systemd | 1.3.0 for real: install with a failing resolver and its recovery, a full and a split tunnel client connecting from network namespaces, `delete`, `doctor`, `repair-network`, `uninstall`, and installing again. Runs in CI on a GitHub runner. | Pass |
+| `tests/integration.sh`, Ubuntu 24.04 container with systemd | 1.3.0 for real: install with a failing resolver and its recovery, a full and a split tunnel client connecting from network namespaces, reachable and unreachable clients, `delete`, `doctor`, `repair-network`, `uninstall`, and installing again. Runs in CI on a GitHub runner. | Pass |
 | `bash -n`, ShellCheck | Run in CI on every push (`.github/workflows/lint.yml`) | Pass |
 | Debian | apt path, same as Ubuntu | Untested |
 | Fedora / RHEL / Rocky / Alma | dnf path | Untested. On RHEL-family systems `qrencode` may need EPEL, which the dnf path does not enable. With firewalld active, its own forward rules may block client traffic even though the iptables rules are present. |
@@ -224,6 +236,7 @@ If you run it on one of the untested systems, an issue with the result (working 
 ### 1.3.0
 
 - `add` asks whether the user gets a full or split tunnel, or takes `--tunnel full|split` (see [Full and split tunnel](#full-and-split-tunnel)). Without a terminal it uses `full`, as before.
+- `add` asks whether other clients can reach the new device, or takes `--reachable yes|no`. Without a terminal it uses `no`. The server now rejects traffic between clients otherwise (see [Upgrading](#upgrading)).
 - `uninstall` command.
 - `encrypted-dns on` sets the resolver up again when it is not running. Before, a resolver failure during `install --encrypted-dns` could only be fixed by turning it off and on.
 - `doctor` suggests `encrypted-dns on`, not `repair-network`, when the resolver is down.
