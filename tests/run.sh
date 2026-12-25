@@ -109,5 +109,35 @@ expect_eq "write_hooks: one PostDown" "$(grep -c '^PostDown = iptables' "$SERVER
 expect_eq "write_hooks: old hooks gone" "$(grep -c 'old' "$SERVER_CONFIG")" "0"
 expect_eq "write_hooks: peers kept" "$(grep -c 'BEGIN_PEER alice' "$SERVER_CONFIG")" "1"
 
+# --- failure handling, with system commands replaced by functions
+# Runs a snippet the way the script runs: a fresh bash with set -e active.
+run_script() {
+    bash -c 'source "$1"
+        require_root() { :; }; require_systemd() { :; }; acquire_lock() { :; }
+        load_state() { WG_INTERFACE=wg0 WG_PORT=51820 WG_SUBNET=10.66.66.0/24 WG_OUT_INTERFACE=ens3
+            WG_SERVER_ADDRESS=10.66.66.1/24 WG_ENCRYPTED_DNS=1; }
+        eval "$2"' _ "$ROOT/wg-manager" "$1" 2>&1
+}
+
+out=$(run_script 'install_packages() { :; }; ip() { return 2; }; cmd_install --endpoint vpn.example.com --interface wgtest0')
+expect_eq "install without an IPv4 route explains itself" \
+    "$(grep -c 'Could not detect the default outbound network interface' <<< "$out")" "1"
+
+resolver_stubs='install_resolver_packages() { :; }; interface_is_up() { return 1; }
+    setup_resolver() { echo SETUP; }; write_hooks() { :; }; set_client_dns() { :; }'
+out=$(run_script "$resolver_stubs; systemctl() { return 3; }; cmd_encrypted_dns on")
+expect_eq "encrypted-dns on retries a resolver that is down" "$(grep -c SETUP <<< "$out")" "1"
+out=$(run_script "$resolver_stubs; systemctl() { return 0; }; cmd_encrypted_dns on")
+expect_eq "encrypted-dns on refuses when the resolver runs" "$(grep -c 'already on' <<< "$out")" "1"
+
+healthy='wg() { :; }; sysctl() { echo 1; }; detect_out_interface() { echo ens3; }; iptables() { return 0; }'
+out=$(run_script "$healthy; systemctl() { return 3; }; cmd_doctor"); rc=$?
+expect_eq "doctor fails when only the resolver is down" "$rc" "1"
+expect_eq "doctor suggests encrypted-dns on for the resolver" "$(grep -c 'encrypted-dns on' <<< "$out")" "1"
+expect_eq "doctor does not suggest repair-network for the resolver" "$(grep -c 'repair-network' <<< "$out")" "0"
+out=$(run_script "$healthy; iptables() { return 1; }; systemctl() { return 0; }; cmd_doctor")
+expect_eq "doctor suggests repair-network for firewall rules" "$(grep -c 'repair-network' <<< "$out")" "1"
+expect_ok "doctor passes when all is well" run_script "$healthy; systemctl() { return 0; }; cmd_doctor"
+
 printf '\n%s failure(s)\n' "$FAILS"
 (( FAILS == 0 ))

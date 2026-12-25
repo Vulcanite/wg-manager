@@ -376,8 +376,8 @@ WantedBy=multi-user.target
 UNIT
     chmod 644 "/etc/systemd/system/$unit"
     systemctl daemon-reload
-    systemctl enable --now "$unit"
-    systemctl is-active --quiet "$unit" || die "The resolver did not start. Check: journalctl -u $unit"
+    { systemctl enable --now "$unit" && systemctl is-active --quiet "$unit"; } ||
+        die "The resolver did not start. Check: journalctl -u $unit"
 }
 
 remove_resolver() {
@@ -477,7 +477,7 @@ cmd_install() {
     WG_SERVER_ADDRESS="${WG_PREFIX}.1/24"
     WG_ENCRYPTED_DNS=$encrypted
     WG_DNS=${dns:-${WG_SERVER_ADDRESS%/*}}
-    WG_OUT_INTERFACE=$(detect_out_interface)
+    WG_OUT_INTERFACE=$(detect_out_interface) || true
     [[ -n $WG_OUT_INTERFACE ]] || die "Could not detect the default outbound network interface."
     SERVER_CONFIG="/etc/wireguard/${WG_INTERFACE}.conf"
 
@@ -509,7 +509,8 @@ CONFIG
     systemctl enable --now "wg-quick@${WG_INTERFACE}.service"
     interface_is_up || die "WireGuard service did not start successfully. Check: systemctl status wg-quick@${WG_INTERFACE}"
     if (( WG_ENCRYPTED_DNS )); then
-        setup_resolver
+        ( setup_resolver ) ||
+            die "WireGuard is running, but its encrypted DNS resolver is not. Fix the error above, then run: sudo $PROGRAM encrypted-dns on"
     fi
 
     info ""
@@ -943,7 +944,7 @@ cmd_doctor() {
     require_root
     load_state
 
-    local failures=0 detected_out peer_count recent_count now handshake
+    local failures=0 resolver_failures=0 detected_out peer_count recent_count now handshake
     printf 'WireGuard network diagnostics\n\n'
 
     if interface_is_up; then
@@ -992,7 +993,7 @@ cmd_doctor() {
             check_ok "Encrypted DNS resolver $(resolver_unit) is running on ${WG_SERVER_ADDRESS%/*}."
         else
             check_fail "Encrypted DNS resolver $(resolver_unit) is not running."
-            failures=$(( failures + 1 ))
+            resolver_failures=1
         fi
     fi
 
@@ -1016,8 +1017,11 @@ cmd_doctor() {
 
     if (( failures > 0 )); then
         printf '\nFound %s network problem(s). Run: sudo %s repair-network\n' "$failures" "$PROGRAM"
-        return 1
     fi
+    if (( resolver_failures )); then
+        printf '\nThe DNS resolver is down. Run: sudo %s encrypted-dns on\n' "$PROGRAM"
+    fi
+    (( failures == 0 && resolver_failures == 0 )) || return 1
     printf '\nNo basic server-side forwarding problem was detected.\n'
 }
 
@@ -1052,7 +1056,10 @@ cmd_encrypted_dns() {
 
     case ${1:-} in
         on)
-            (( ! WG_ENCRYPTED_DNS )) || die "Encrypted DNS is already on."
+            # When the setting is on but the resolver is not running, set it up again.
+            if (( WG_ENCRYPTED_DNS )) && systemctl is-active --quiet "$(resolver_unit)"; then
+                die "Encrypted DNS is already on."
+            fi
             install_resolver_packages
             WG_ENCRYPTED_DNS=1
             setup_resolver
