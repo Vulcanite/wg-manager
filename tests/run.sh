@@ -240,6 +240,10 @@ audit_at $(( T + 180 )) phone=$(( T + 170 )) laptop=0
 expect_eq "audit: renewed handshakes add nothing" "$(audit_log | wc -l)" "1"
 audit_at $(( T + 240 )) phone=0 laptop=0
 expect_eq "audit: an interface restart is not a disconnect" "$(audit_log | wc -l)" "1"
+audit_at $(( T + 350 )) phone=$(( T + 170 )) laptop=0
+expect_eq "audit: still connected after 180 seconds" "$(audit_log | wc -l)" "1"
+audit_at $(( T + 351 )) phone=$(( T + 170 )) laptop=0
+expect_eq "audit: disconnected after 181 seconds" "$(audit_log | wc -l)" "2"
 audit_at $(( T + 480 )) phone=0 laptop=$(( T + 470 ))
 expect_eq "audit: disconnect uses the last handshake" "$(audit_log | grep disconnected)" \
     '{"time":1798200170,"event":"disconnected","user":"phone"}'

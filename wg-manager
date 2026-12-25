@@ -22,8 +22,9 @@ FORWARD_SYSCTL="/etc/sysctl.d/99-wireguard-forward.conf"
 AUDIT_DIR="/var/log/wg-manager"
 AUDIT_UNIT="/etc/systemd/system/wg-manager-audit"
 AUDIT_KEEP_DAYS="30"
-# A connected client renews its handshake about every 2 minutes.
-AUDIT_GAP_SECONDS="300"
+# A connected client renews its handshake about every 2 minutes, and WireGuard drops
+# a session that is 3 minutes old.
+AUDIT_GAP_SECONDS="180"
 
 LOCK_HELD=0
 PENDING_USER=""

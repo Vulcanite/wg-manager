@@ -198,7 +198,7 @@ They are in `/var/log/wg-manager/audit-<date>.jsonl`, one file per UTC day, read
 How it works, and what follows from that:
 
 - WireGuard does not report connections, so a systemd timer (`wg-manager-audit.timer`) checks the latest handshakes once a minute. A new connection shows up within about a minute, with the time of its handshake.
-- WireGuard has no disconnect either. A user counts as disconnected after 5 minutes without a handshake, and the entry has the time of the last one.
+- WireGuard has no disconnect either. A connected client renews its handshake about every 2 minutes, so a user counts as disconnected after 3 minutes without one. The entry has the time of the last handshake.
 - A phone that sleeps for longer than that shows up as several connections.
 - Users who are already connected when you turn it on are recorded from their latest handshake.
 - Deleted users stay in the log until their entries expire.
