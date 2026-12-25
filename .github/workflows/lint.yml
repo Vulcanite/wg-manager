@@ -19,7 +19,16 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -x wg-manager tests/run.sh
+          shellcheck -x wg-manager tests/*.sh
 
       - name: tests
         run: bash tests/run.sh
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: end-to-end test
+        run: sudo bash tests/integration.sh

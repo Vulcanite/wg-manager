@@ -139,5 +139,51 @@ out=$(run_script "$healthy; iptables() { return 1; }; systemctl() { return 0; };
 expect_eq "doctor suggests repair-network for firewall rules" "$(grep -c 'repair-network' <<< "$out")" "1"
 expect_ok "doctor passes when all is well" run_script "$healthy; systemctl() { return 0; }; cmd_doctor"
 
+# --- tunnel type
+expect_eq   "full tunnel routes everything"   "$(client_allowed_ips full)" "0.0.0.0/0, ::/0"
+expect_eq   "split tunnel routes the subnet"  "$(client_allowed_ips split)" "10.66.66.0/24"
+expect_fail "unknown tunnel type"             client_allowed_ips half
+
+# --- add, qr, dns and uninstall against a temporary directory
+# Paths and system commands are replaced, so nothing outside $TMP is touched.
+sandbox() {
+    run_script "BASE_DIR=$TMP/base USERS_DIR=$TMP/base/users STATE_FILE=$TMP/base/settings.conf
+        FORWARD_SYSCTL=$TMP/forward.conf SERVER_CONFIG=$TMP/server.conf
+        WG_PREFIX=10.66.66 WG_DNS=1.1.1.1 WG_ENDPOINT=vpn.example.com:51820
+        wg() { case \$1 in genkey|genpsk|pubkey) echo KEY ;; show) (( WG_UP )) ;; esac; }
+        qrencode() { :; }; generate_qr_png() { :; }; systemctl() { :; }; iptables() { :; }; wg-quick() { :; }
+        command_exists() { return 1; }; resolver_conf() { echo $TMP/resolver.conf; }
+        WG_UP=1
+        $1" < /dev/null
+}
+allowed() { grep '^AllowedIPs' "$TMP/base/users/$1/$1.conf"; }
+mkdir -p "$TMP/base/users"
+echo SERVERKEY > "$TMP/base/server-public.key"
+touch "$TMP/base/settings.conf" "$TMP/forward.conf"
+printf '[Interface]\n' > "$TMP/server.conf"
+
+sandbox 'cmd_add dave' >/dev/null
+expect_eq "add defaults to full without a terminal" "$(allowed dave)" "AllowedIPs = 0.0.0.0/0, ::/0"
+sandbox 'cmd_add --tunnel split erin' >/dev/null
+expect_eq "add --tunnel split" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
+expect_eq "server side stays one address" "$(grep -c '^AllowedIPs = 10.66.66.3/32' "$TMP/server.conf")" "1"
+expect_fail "add rejects a bad tunnel type"  sandbox 'cmd_add frank --tunnel half'
+expect_fail "add rejects a missing value"    sandbox 'cmd_add frank --tunnel'
+expect_fail "add rejects an extra argument"  sandbox 'cmd_add frank grace'
+expect_fail "add rejects an existing user"   sandbox 'cmd_add dave'
+expect_eq   "rejected adds leave no user"    "$(cd "$TMP/base/users" && echo *)" "dave erin"
+
+expect_eq "qr has no IPv6 note for split" "$(sandbox 'cmd_qr erin' | grep -c 'predates')" "0"
+sed -i 's|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0|' "$TMP/base/users/dave/dave.conf"
+expect_eq "qr keeps the IPv6 note for old profiles" "$(sandbox 'cmd_qr dave' | grep -c 'predates')" "1"
+sandbox 'cmd_dns 9.9.9.9' >/dev/null
+expect_eq "dns changes keep the split tunnel" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
+
+expect_fail "uninstall needs --yes without a terminal" sandbox 'WG_UP=0; cmd_uninstall'
+expect_fail "uninstall stops if the interface stays up" sandbox 'cmd_uninstall --yes'
+expect_eq   "refused uninstalls delete nothing" "$(cd "$TMP/base/users" && echo *)" "dave erin"
+expect_ok   "uninstall --yes" sandbox 'WG_UP=0; cmd_uninstall --yes'
+expect_eq   "uninstall removes config, users and settings" "$(ls "$TMP")" "wg0.conf"
+
 printf '\n%s failure(s)\n' "$FAILS"
 (( FAILS == 0 ))
