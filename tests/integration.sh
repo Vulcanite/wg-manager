@@ -5,7 +5,8 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WGM="$ROOT/wg-manager"
+WGM_DIR=/root/wgm-test    # the audit timer only accepts a script that only root can change
+WGM="$WGM_DIR/wg-manager"
 SERVER_IP=192.0.2.1
 FAILS=0
 
@@ -15,13 +16,15 @@ if [[ -e /etc/wireguard/wg-manager || -e /etc/wireguard/wg0.conf ]]; then
     exit 1
 fi
 
+install -d -m 700 "$WGM_DIR"
+install -m 755 "$ROOT/wg-manager" "$WGM"
 TMP=$(mktemp -d)
 cleanup() {
     ip netns del wgt-full 2>/dev/null
     ip netns del wgt-split 2>/dev/null
     ip addr del "$SERVER_IP/32" dev lo 2>/dev/null
     [[ ! -e /etc/wireguard/wg-manager/settings.conf ]] || "$WGM" uninstall --yes >/dev/null 2>&1
-    rm -rf "$TMP"
+    rm -rf "$TMP" "$WGM_DIR"
 }
 trap cleanup EXIT
 
@@ -75,6 +78,16 @@ check     "encrypted-dns on recovers"                  "$WGM" encrypted-dns on
 check     "doctor passes"                              "$WGM" doctor
 check_not "encrypted-dns on again refuses"             "$WGM" encrypted-dns on
 
+# --- audit log
+AUDIT=wg-manager-audit
+audit_run() { systemctl start $AUDIT.service; }
+audit_says() { cat /var/log/wg-manager/audit-*.jsonl | grep -q "\"event\":\"$1\",\"user\":\"$2\""; }
+install -m 757 "$ROOT/wg-manager" "$WGM_DIR/writable"
+check_not "audit on refuses a script others can change" "$WGM_DIR/writable" audit on
+check     "audit on"                                  "$WGM" audit on
+check_not "audit on again refuses"                    "$WGM" audit on
+check     "audit log is readable by root only"        test "$(stat -c %a /var/log/wg-manager)" = 700
+
 # --- users and tunnel types
 check "add a full tunnel user"  "$WGM" add full --tunnel full
 check "add answers the prompts"  bash -c "printf 'split\nyes\n' | script -qec '$WGM add split' /dev/null"
@@ -98,10 +111,18 @@ check     "reachable also works where FORWARD ends in REJECT" ip netns exec wgt-
 iptables -D FORWARD -j REJECT
 "$WGM" list > "$TMP/last" 2>&1
 check "list shows both users as active"        test "$(grep -c ' active ' "$TMP/last")" -eq 2
+check "audit records a run"                    audit_run
+check "audit logged full"                      audit_says connected full
+check "audit logged split"                     audit_says connected split
+"$WGM" audit > "$TMP/last" 2>&1
+check "audit shows both as connected"          test "$(grep -c 'still connected' "$TMP/last")" -eq 2
 check "traffic"                                "$WGM" traffic
 check "traffic for one user"                   "$WGM" traffic full
 check "delete"                                 "$WGM" delete full
 check_not "deleted client is cut off"          ip netns exec wgt-full ping -I full -c 1 -W 2 10.66.66.1
+
+check "audit records a run after the delete"   audit_run
+check "audit logged the end for full"          audit_says disconnected full
 
 # --- upkeep
 iptables -D INPUT -p udp --dport 51820 -j ACCEPT
@@ -114,12 +135,31 @@ check     "delete a reachable client"          "$WGM" delete split
 check_not "its address is closed again"        iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
 check     "add a reachable user for uninstall" "$WGM" add last --reachable yes
 
+# --- the timer runs by itself, and quietly
+last_run() { systemctl show -p ExecMainStartTimestampMonotonic --value $AUDIT.service; }
+seen=$(last_run)
+for _ in $(seq 70); do [[ $(last_run) == "$seen" ]] || break; sleep 1; done
+check_not "the timer runs without help"        test "$(last_run)" = "$seen"
+check     "the last timer run succeeded"       "$WGM" doctor
+check     "timer runs do not fill the journal" test "$(journalctl -q -u $AUDIT.service | wc -l)" -eq 0
+systemctl stop $AUDIT.timer
+check_not "doctor notices a stopped audit log" "$WGM" doctor
+check     "audit on starts it again"           "$WGM" audit on
+check     "and keeps the entries"              audit_says connected full
+mv /var/log/wg-manager "$TMP/log"
+check_not "a run without its directory fails"  audit_run
+check_not "doctor notices failing runs"        "$WGM" doctor
+check     "audit on repairs it"                "$WGM" audit on
+check     "doctor passes again"                "$WGM" doctor
+
 # --- uninstall
 check_not "uninstall needs --yes without a terminal" bash -c "'$WGM' uninstall < /dev/null"
 check     "refused uninstall keeps the interface"    wg show wg0
 check     "uninstall --yes"                    "$WGM" uninstall --yes
 check_not "interface is gone"                  wg show wg0
 check_not "files are gone"                     ls /etc/wireguard/wg-manager /etc/wireguard/wg0.conf
+check_not "audit log is gone"                  ls /var/log/wg-manager
+check_not "audit timer is gone"                systemctl cat $AUDIT.timer
 check     "firewall is back to how it was"     test "$(rules)" = "$before"
 check     "install works again afterwards"     "$WGM" install --endpoint "$SERVER_IP"
 check     "uninstall by typing yes"            bash -c "printf 'yes\n' | script -qec '$WGM uninstall' /dev/null"

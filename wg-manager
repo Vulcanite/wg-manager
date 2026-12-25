@@ -7,7 +7,7 @@ IFS=$'\n\t'
 umask 077
 
 PROGRAM=${0##*/}
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 BASE_DIR="/etc/wireguard/wg-manager"
 STATE_FILE="$BASE_DIR/settings.conf"
@@ -19,6 +19,12 @@ DEFAULT_SUBNET="10.66.66.0/24"
 DEFAULT_DNS="1.1.1.1, 1.0.0.1"
 DEFAULT_ACTIVE_SECONDS="180"
 FORWARD_SYSCTL="/etc/sysctl.d/99-wireguard-forward.conf"
+AUDIT_DIR="/var/log/wg-manager"
+AUDIT_UNIT="/etc/systemd/system/wg-manager-audit"
+AUDIT_KEEP_DAYS="30"
+# A connected client renews its handshake about every 2 minutes, and WireGuard drops
+# a session that is 3 minutes old.
+AUDIT_GAP_SECONDS="180"
 
 LOCK_HELD=0
 PENDING_USER=""
@@ -1047,6 +1053,214 @@ set_client_dns() {
     info "Existing devices must re-import the updated profile or change DNS locally before reconnecting."
 }
 
+audit_is_on() {
+    [[ -e $AUDIT_UNIT.timer ]]
+}
+
+audit_is_recording() {
+    systemctl is-active --quiet "${AUDIT_UNIT##*/}.timer" &&
+        ! systemctl is-failed --quiet "${AUDIT_UNIT##*/}.service"
+}
+
+audit_event() {
+    printf '{"time":%s,"event":"%s","user":"%s"}\n' "$1" "$2" "$3"
+}
+
+# Compares the current handshakes with the previous run and logs who connected or
+# disconnected. The state file has one "<user> <last handshake>" line per connected
+# user, so the last handshake is still known after the interface restarts.
+audit_record() {
+    local now=$1 user_dir user key seen last day file events="" state=""
+    local -A connected=()
+
+    if [[ -r $AUDIT_DIR/state ]]; then
+        while IFS=' ' read -r user last; do
+            connected[$user]=$last
+        done < "$AUDIT_DIR/state"
+    fi
+    STAT_HANDSHAKE=()
+    if interface_is_up; then
+        load_runtime_stats
+    fi
+
+    for user_dir in "$USERS_DIR"/*; do
+        [[ -r $user_dir/public.key ]] || continue
+        user=${user_dir##*/}
+        key=$(<"$user_dir/public.key")
+        seen=${STAT_HANDSHAKE[$key]:-0}
+        last=${connected[$user]:-0}
+        unset "connected[$user]"
+
+        if (( last > 0 && seen > last && seen - last <= AUDIT_GAP_SECONDS )); then
+            last=$seen
+        fi
+        if (( last > 0 && (seen - last > AUDIT_GAP_SECONDS || now - last > AUDIT_GAP_SECONDS) )); then
+            events+=$(audit_event "$last" disconnected "$user")$'\n'
+            last=0
+        fi
+        if (( last == 0 && seen > 0 && now - seen <= AUDIT_GAP_SECONDS )); then
+            events+=$(audit_event "$seen" connected "$user")$'\n'
+            last=$seen
+        fi
+        if (( last > 0 )); then
+            state+="$user $last"$'\n'
+        fi
+    done
+    # What is left belongs to deleted users.
+    for user in "${!connected[@]}"; do
+        events+=$(audit_event "${connected[$user]}" disconnected "$user")$'\n'
+    done
+
+    TZ=UTC printf -v day '%(%Y-%m-%d)T' "$now"
+    if [[ -n $events ]]; then
+        printf '%s' "$events" >> "$AUDIT_DIR/audit-$day.jsonl"
+    fi
+    printf '%s' "$state" > "$AUDIT_DIR/state.new"
+    mv -f "$AUDIT_DIR/state.new" "$AUDIT_DIR/state"
+
+    TZ=UTC printf -v day '%(%Y-%m-%d)T' "$(( now - AUDIT_KEEP_DAYS * 86400 ))"
+    for file in "$AUDIT_DIR"/audit-*.jsonl; do
+        if [[ -e $file && ${file##*/} < "audit-$day.jsonl" ]]; then
+            rm -f -- "$file"
+        fi
+    done
+}
+
+# Run by the systemd timer.
+cmd_audit_record() {
+    require_root
+    load_state
+    [[ -d $AUDIT_DIR ]] || die "The audit log is off."
+    audit_record "$(date +%s)"
+}
+
+# The timer runs this script as root, so nobody else may be able to replace it.
+audit_script_path() {
+    local script path owner mode
+    script=$(realpath -- "${BASH_SOURCE[0]}")
+    path=$script
+    while true; do
+        IFS=' ' read -r owner mode < <(stat -c '%u %a' -- "$path")
+        (( owner == 0 && (8#$mode & 8#022) == 0 )) ||
+            die "The audit timer runs this script as root, but users other than root can change $path. Install it first: sudo install -m 755 -o root -g root $script /usr/local/sbin/wg-manager"
+        [[ $path != / ]] || break
+        path=$(dirname -- "$path")
+    done
+    printf '%s\n' "$script"
+}
+
+audit_on() {
+    local script
+    if audit_is_on && audit_is_recording; then
+        die "The audit log is already on."
+    fi
+    script=$(audit_script_path)
+    mkdir -p "$AUDIT_DIR"
+    chmod 700 "$AUDIT_DIR"
+
+    # LogLevelMax keeps "Started/Finished" lines for every minute out of the journal.
+    cat > "$AUDIT_UNIT.service" <<UNIT
+[Unit]
+Description=$PROGRAM audit log
+
+[Service]
+Type=oneshot
+ExecStart="$script" audit-record
+SyslogLevel=warning
+LogLevelMax=notice
+UNIT
+    cat > "$AUDIT_UNIT.timer" <<UNIT
+[Unit]
+Description=$PROGRAM audit log, every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNIT
+    chmod 644 "$AUDIT_UNIT.service" "$AUDIT_UNIT.timer"
+    systemctl daemon-reload
+    { systemctl start "${AUDIT_UNIT##*/}.service" && systemctl enable --now "${AUDIT_UNIT##*/}.timer"; } ||
+        die "The audit log did not start. Check: journalctl -u ${AUDIT_UNIT##*/}"
+
+    info "The audit log is on. Entries are kept for $AUDIT_KEEP_DAYS days in $AUDIT_DIR."
+    info "Show it with: sudo $PROGRAM audit"
+}
+
+audit_off() {
+    systemctl disable --now "${AUDIT_UNIT##*/}.timer" 2>/dev/null || true
+    systemctl stop "${AUDIT_UNIT##*/}.service" 2>/dev/null || true
+    rm -f -- "$AUDIT_UNIT.timer" "$AUDIT_UNIT.service"
+    systemctl daemon-reload
+    rm -rf -- "$AUDIT_DIR"
+}
+
+# Prints one line per connection, oldest first; optionally for one user only.
+audit_show() {
+    local only=${1:-} file line user time start stop from to rows=""
+    local -A since=()
+    local pattern='^\{"time":([0-9]+),"event":"(connected|disconnected)","user":"([A-Za-z0-9_.-]+)"\}$'
+
+    for file in "$AUDIT_DIR"/audit-*.jsonl; do
+        [[ -r $file ]] || continue
+        while IFS= read -r line; do
+            [[ $line =~ $pattern ]] || continue
+            time=${BASH_REMATCH[1]}
+            user=${BASH_REMATCH[3]}
+            [[ -z $only || $user == "$only" ]] || continue
+            if [[ ${BASH_REMATCH[2]} == connected ]]; then
+                since[$user]=$time
+            else
+                rows+="${since[$user]:-0} $time $user"$'\n'
+                unset "since[$user]"
+            fi
+        done < "$file"
+    done
+    for user in "${!since[@]}"; do
+        rows+="${since[$user]} 0 $user"$'\n'
+    done
+    if [[ -z $rows ]]; then
+        info "No connections recorded${only:+ for $only} yet."
+        return
+    fi
+
+    printf '%-32s %-20s %-20s\n' "USER" "CONNECTED" "LAST SEEN"
+    printf '%-32s %-20s %-20s\n' "--------------------------------" "-------------------" "-------------------"
+    while IFS=' ' read -r start stop user; do
+        # The connect entry of a long connection can be older than the kept files.
+        from="earlier"
+        to="still connected"
+        (( start == 0 )) || printf -v from '%(%Y-%m-%d %H:%M:%S)T' "$start"
+        (( stop == 0 )) || printf -v to '%(%Y-%m-%d %H:%M:%S)T' "$stop"
+        printf '%-32s %-20s %-20s\n' "$user" "$from" "$to"
+    done < <(printf '%s' "$rows" | sort -s -n -k1,1)
+}
+
+cmd_audit() {
+    require_root
+    load_state
+
+    case ${1:-} in
+        on)
+            acquire_lock
+            audit_on
+            ;;
+        off)
+            acquire_lock
+            audit_is_on || die "The audit log is already off."
+            audit_off
+            info "The audit log is off and its entries are deleted."
+            ;;
+        *)
+            [[ -z ${1:-} ]] || validate_username "$1"
+            audit_is_on || die "The audit log is off. Turn it on with: sudo $PROGRAM audit on"
+            audit_show "${1:-}"
+            ;;
+    esac
+}
+
 check_ok() {
     printf '[OK]   %s\n' "$*"
 }
@@ -1059,7 +1273,7 @@ cmd_doctor() {
     require_root
     load_state
 
-    local failures=0 resolver_failures=0 detected_out peer_count recent_count now handshake
+    local failures=0 resolver_failures=0 audit_failures=0 detected_out peer_count recent_count now handshake
     printf 'WireGuard network diagnostics\n\n'
 
     if interface_is_up; then
@@ -1112,6 +1326,15 @@ cmd_doctor() {
         fi
     fi
 
+    if audit_is_on; then
+        if audit_is_recording; then
+            check_ok "Audit log is recording."
+        else
+            check_fail "Audit log is on but not recording. Check: journalctl -u ${AUDIT_UNIT##*/}"
+            audit_failures=1
+        fi
+    fi
+
     if interface_is_up; then
         now=$(date +%s)
         peer_count=0
@@ -1136,7 +1359,10 @@ cmd_doctor() {
     if (( resolver_failures )); then
         printf '\nThe DNS resolver is down. Run: sudo %s encrypted-dns on\n' "$PROGRAM"
     fi
-    (( failures == 0 && resolver_failures == 0 )) || return 1
+    if (( audit_failures )); then
+        printf '\nThe audit log has stopped. Run: sudo %s audit on\n' "$PROGRAM"
+    fi
+    (( failures == 0 && resolver_failures == 0 && audit_failures == 0 )) || return 1
     printf '\nNo basic server-side forwarding problem was detected.\n'
 }
 
@@ -1215,7 +1441,7 @@ cmd_uninstall() {
     for user_dir in "$USERS_DIR"/*; do
         [[ ! -d $user_dir ]] || count=$(( count + 1 ))
     done
-    info "This stops $WG_INTERFACE and permanently deletes the server key and $count user(s) with their keys and profiles."
+    info "This stops $WG_INTERFACE and permanently deletes the server key and $count user(s) with their keys and profiles, and the audit log if it is on."
     if (( ! assume_yes )); then
         [[ -t 0 ]] || die "Pass --yes to uninstall without a prompt."
         read -r -p "Type yes to continue: " answer
@@ -1235,6 +1461,9 @@ cmd_uninstall() {
     # Also when the setting is off: a failed "encrypted-dns on" leaves these files.
     if [[ -e /etc/systemd/system/$(resolver_unit) || -e $(resolver_conf) ]]; then
         remove_resolver
+    fi
+    if audit_is_on || [[ -e $AUDIT_DIR ]]; then
+        audit_off
     fi
 
     # The settings go last, so an interrupted uninstall can be run again.
@@ -1259,6 +1488,7 @@ print_config() {
     printf 'Server address:     %s\n' "$WG_SERVER_ADDRESS"
     printf 'Client DNS:         %s\n' "$WG_DNS"
     printf 'Encrypted DNS:      %s\n' "$( (( WG_ENCRYPTED_DNS )) && printf 'on (%s)' "$(resolver_unit)" || printf off)"
+    printf 'Audit log:          %s\n' "$(audit_is_on && printf on || printf off)"
     printf 'Outbound interface: %s\n' "$WG_OUT_INTERFACE"
     printf 'Service state:      %s\n' "$(interface_is_up && printf up || printf down)"
 }
@@ -1278,6 +1508,8 @@ Usage:
   sudo $PROGRAM qr <username>
   sudo $PROGRAM dns "<server1, server2>"
   sudo $PROGRAM encrypted-dns on|off
+  sudo $PROGRAM audit [username]
+  sudo $PROGRAM audit on|off
   sudo $PROGRAM doctor
   sudo $PROGRAM repair-network
   sudo $PROGRAM config
@@ -1296,6 +1528,10 @@ Add options:
                         subnet does. Asked in a terminal; otherwise full.
   --reachable yes|no    Whether other VPN clients can connect to this device. Asked in
                         a terminal; otherwise no.
+
+Audit log:
+  Records when each user connects and was last seen, for $AUDIT_KEEP_DAYS days. Off by default.
+  "audit off" also deletes the recorded entries.
 
 Examples:
   sudo $PROGRAM install --endpoint vpn.example.com
@@ -1329,6 +1565,7 @@ WireGuard Manager
 12) Repair forwarding/NAT
 13) Turn encrypted DNS on or off
 14) Uninstall
+15) Audit log
 0) Exit
 MENU
     local choice value endpoint
@@ -1372,6 +1609,10 @@ MENU
             cmd_encrypted_dns "$value"
             ;;
         14) cmd_uninstall ;;
+        15)
+            read -r -p "Username, on, off, or Enter for all users: " value
+            cmd_audit "$value"
+            ;;
         0) exit 0 ;;
         *) die "Invalid selection." ;;
     esac
@@ -1405,6 +1646,8 @@ main() {
         repair-network|repair) cmd_repair_network "$@" ;;
         config)       print_config "$@" ;;
         uninstall)    cmd_uninstall "$@" ;;
+        audit)        cmd_audit "$@" ;;
+        audit-record) cmd_audit_record ;;
         help|-h|--help) usage ;;
         *)
             usage >&2

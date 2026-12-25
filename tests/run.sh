@@ -131,7 +131,7 @@ expect_eq "encrypted-dns on retries a resolver that is down" "$(grep -c SETUP <<
 out=$(run_script "$resolver_stubs; systemctl() { return 0; }; cmd_encrypted_dns on")
 expect_eq "encrypted-dns on refuses when the resolver runs" "$(grep -c 'already on' <<< "$out")" "1"
 
-healthy='wg() { :; }; sysctl() { echo 1; }; detect_out_interface() { echo ens3; }; iptables() { return 0; }'
+healthy='AUDIT_UNIT=/nonexistent/unit; wg() { :; }; sysctl() { echo 1; }; detect_out_interface() { echo ens3; }; iptables() { return 0; }'
 out=$(run_script "$healthy; systemctl() { return 3; }; cmd_doctor"); rc=$?
 expect_eq "doctor fails when only the resolver is down" "$rc" "1"
 expect_eq "doctor suggests encrypted-dns on for the resolver" "$(grep -c 'encrypted-dns on' <<< "$out")" "1"
@@ -149,7 +149,7 @@ expect_fail "unknown tunnel type"             client_allowed_ips half
 # Paths and system commands are replaced, so nothing outside $TMP is touched.
 sandbox() {
     run_script "BASE_DIR=$TMP/base USERS_DIR=$TMP/base/users STATE_FILE=$TMP/base/settings.conf
-        FORWARD_SYSCTL=$TMP/forward.conf SERVER_CONFIG=$TMP/server.conf
+        FORWARD_SYSCTL=$TMP/forward.conf AUDIT_DIR=$TMP/audit AUDIT_UNIT=$TMP/audit-unit SERVER_CONFIG=$TMP/server.conf
         WG_PREFIX=10.66.66 WG_DNS=1.1.1.1 WG_ENDPOINT=vpn.example.com:51820
         wg() { case \$1 in genkey|genpsk|pubkey) echo KEY ;; show) (( WG_UP )) ;; esac; }
         qrencode() { :; }; generate_qr_png() { :; }; systemctl() { :; }; iptables() { :; }; wg-quick() { :; }
@@ -214,6 +214,68 @@ cp "$TMP/server.conf" "$SERVER_CONFIG"
 ( USERS_DIR="$TMP/many"; write_hooks ) >/dev/null 2>&1
 expect_eq "253 reachable clients" "$(grep '^PostUp' "$SERVER_CONFIG" | grep -o -- '-I FORWARD -i %i -o %i -d ' | wc -l)" "253"
 rm -rf "$TMP/many"
+
+# --- audit log
+# audit_at <epoch> <user=handshake...>: one timer run at that time, for users with these handshakes.
+audit_at() {
+    local pair setup=""
+    for pair in "${@:2}"; do
+        mkdir -p "$TMP/audit-users/${pair%=*}"
+        echo "KEY-${pair%=*}" > "$TMP/audit-users/${pair%=*}/public.key"
+        setup+="STAT_HANDSHAKE[KEY-${pair%=*}]=${pair#*=}; "
+    done
+    sandbox "load_state; USERS_DIR=$TMP/audit-users; load_runtime_stats() { $setup :; }; audit_record $1"
+}
+audit_log() { cat "$TMP"/audit/audit-*.jsonl 2>/dev/null; }
+show_audit() { TZ=UTC sandbox "audit_show ${1:-}" | tail -n +3 | tr -s ' '; }
+mkdir "$TMP/audit"
+T=1798200000    # 2026-12-25 12:00:00 UTC
+
+audit_at $T phone=0 laptop=0
+expect_eq "audit: nothing to log for idle users" "$(audit_log)" ""
+audit_at $(( T + 60 )) phone=$(( T + 50 )) laptop=0
+expect_eq "audit: connect is one JSON line" "$(audit_log)" '{"time":1798200050,"event":"connected","user":"phone"}'
+expect_eq "audit: a connected user shows at once" "$(show_audit)" "phone 2026-12-25 12:00:50 still connected "
+audit_at $(( T + 180 )) phone=$(( T + 170 )) laptop=0
+expect_eq "audit: renewed handshakes add nothing" "$(audit_log | wc -l)" "1"
+audit_at $(( T + 240 )) phone=0 laptop=0
+expect_eq "audit: an interface restart is not a disconnect" "$(audit_log | wc -l)" "1"
+audit_at $(( T + 350 )) phone=$(( T + 170 )) laptop=0
+expect_eq "audit: still connected after 180 seconds" "$(audit_log | wc -l)" "1"
+audit_at $(( T + 351 )) phone=$(( T + 170 )) laptop=0
+expect_eq "audit: disconnected after 181 seconds" "$(audit_log | wc -l)" "2"
+audit_at $(( T + 480 )) phone=0 laptop=$(( T + 470 ))
+expect_eq "audit: disconnect uses the last handshake" "$(audit_log | grep disconnected)" \
+    '{"time":1798200170,"event":"disconnected","user":"phone"}'
+audit_at $(( T + 540 )) phone=0 laptop=$(( T + 470 ))
+expect_eq "audit: a disconnect is logged once" "$(audit_log | grep -c disconnected)" "1"
+# The server was off for an hour and laptop is back: two connections, not one long one.
+audit_at $(( T + 4200 )) phone=0 laptop=$(( T + 4190 ))
+expect_eq "audit: a gap splits the connection" "$(show_audit laptop | tr '\n' '|')" \
+    "laptop 2026-12-25 12:07:50 2026-12-25 12:07:50 |laptop 2026-12-25 13:09:50 still connected |"
+rm -r "$TMP/audit-users/laptop"
+audit_at $(( T + 4260 )) phone=0
+expect_eq "audit: deleting a user ends the connection" "$(show_audit laptop | tail -1)" \
+    "laptop 2026-12-25 13:09:50 2026-12-25 13:09:50 "
+expect_eq "audit: every line is valid JSON" \
+    "$(audit_log | python3 -c 'import json,sys; print(all(set(json.loads(l)) == {"time","event","user"} for l in sys.stdin))')" "True"
+touch "$TMP/audit/audit-2026-11-24.jsonl" "$TMP/audit/audit-2026-11-25.jsonl"
+audit_at $(( T + 4320 )) phone=0
+expect_eq "audit: files older than 30 days are deleted" "$(cd "$TMP/audit" && echo audit-*)" \
+    "audit-2026-11-25.jsonl audit-2026-12-25.jsonl"
+rm "$TMP/audit/audit-2026-11-25.jsonl"
+expect_eq "audit: day files use UTC" "$(TZ=Asia/Singapore audit_at 1798221600 phone=1798221590; cd "$TMP/audit" && echo audit-*)" \
+    "audit-2026-12-25.jsonl"
+expect_fail "audit: showing it while off fails" sandbox 'cmd_audit'
+if (( EUID != 0 )); then
+    expect_fail "audit on refuses a script others can change" sandbox 'cmd_audit on'
+fi
+expect_eq "audit on refused: no timer left behind" "$(cd "$TMP" && echo audit-unit*)" "audit-unit*"
+: > "$TMP/audit-unit.timer"
+sandbox 'cmd_audit off' >/dev/null
+expect_eq "audit off deletes the timer and the log" "$(cd "$TMP" && echo audit audit-unit* | xargs ls -d 2>/dev/null)" ""
+rm -r "$TMP/audit-users"
+mkdir "$TMP/audit"; : > "$TMP/audit-unit.timer"    # uninstall below must remove these
 
 expect_fail "uninstall needs --yes without a terminal" sandbox 'WG_UP=0; cmd_uninstall'
 expect_fail "uninstall stops if the interface stays up" sandbox 'cmd_uninstall --yes'
