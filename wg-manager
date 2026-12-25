@@ -7,7 +7,7 @@ IFS=$'\n\t'
 umask 077
 
 PROGRAM=${0##*/}
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 BASE_DIR="/etc/wireguard/wg-manager"
 STATE_FILE="$BASE_DIR/settings.conf"
@@ -18,10 +18,12 @@ DEFAULT_PORT="51820"
 DEFAULT_SUBNET="10.66.66.0/24"
 DEFAULT_DNS="1.1.1.1, 1.0.0.1"
 DEFAULT_ACTIVE_SECONDS="180"
+FORWARD_SYSCTL="/etc/sysctl.d/99-wireguard-forward.conf"
 
 LOCK_HELD=0
 PENDING_USER=""
 PENDING_KEY=""
+PENDING_IP=""
 
 die() {
     printf 'Error: %s\n' "$*" >&2
@@ -40,6 +42,10 @@ cleanup() {
             ( remove_peer_block "$PENDING_USER" ) || true
         fi
         rm -rf -- "${USERS_DIR:?}/$PENDING_USER"
+        if [[ -n $PENDING_IP ]]; then
+            apply_firewall_rules delete < <(reachable_rule "$PENDING_IP")
+            ( write_hooks ) || true
+        fi
         printf 'Rolled back the partly added user %s.\n' "$PENDING_USER" >&2
     fi
     if (( LOCK_HELD )); then
@@ -216,6 +222,15 @@ interface_is_up() {
     wg show "$WG_INTERFACE" >/dev/null 2>&1
 }
 
+close_host_firewall() {
+    if command_exists ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw delete allow "${WG_PORT}/udp" || true
+    elif command_exists firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-port="${WG_PORT}/udp" || true
+        firewall-cmd --reload || true
+    fi
+}
+
 open_host_firewall() {
     if command_exists ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
         ufw allow "${WG_PORT}/udp"
@@ -241,6 +256,24 @@ firewall_rules() {
     if (( WG_ENCRYPTED_DNS )); then
         dns_firewall_rules
     fi
+    client_firewall_rules
+}
+
+# Traffic between clients. Each rule is inserted above the previous one, so the
+# REJECT comes first here and ends up below the exceptions.
+client_firewall_rules() {
+    local user_dir
+    printf '%s\n' \
+        "filter I FORWARD -i %i -o %i -j REJECT" \
+        "filter I FORWARD -i %i -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    for user_dir in "$USERS_DIR"/*; do
+        [[ -e $user_dir/reachable && -r $user_dir/ip ]] || continue
+        reachable_rule "$(<"$user_dir/ip")"
+    done
+}
+
+reachable_rule() {
+    printf 'filter I FORWARD -i %%i -o %%i -d %s/32 -j ACCEPT\n' "$1"
 }
 
 dns_firewall_rules() {
@@ -287,8 +320,8 @@ write_hooks() {
 }
 
 enable_forwarding() {
-    printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/99-wireguard-forward.conf
-    chmod 644 /etc/sysctl.d/99-wireguard-forward.conf
+    printf 'net.ipv4.ip_forward = 1\n' > "$FORWARD_SYSCTL"
+    chmod 644 "$FORWARD_SYSCTL"
     sysctl -q -w net.ipv4.ip_forward=1
 }
 
@@ -376,8 +409,8 @@ WantedBy=multi-user.target
 UNIT
     chmod 644 "/etc/systemd/system/$unit"
     systemctl daemon-reload
-    systemctl enable --now "$unit"
-    systemctl is-active --quiet "$unit" || die "The resolver did not start. Check: journalctl -u $unit"
+    { systemctl enable --now "$unit" && systemctl is-active --quiet "$unit"; } ||
+        die "The resolver did not start. Check: journalctl -u $unit"
 }
 
 remove_resolver() {
@@ -477,12 +510,14 @@ cmd_install() {
     WG_SERVER_ADDRESS="${WG_PREFIX}.1/24"
     WG_ENCRYPTED_DNS=$encrypted
     WG_DNS=${dns:-${WG_SERVER_ADDRESS%/*}}
-    WG_OUT_INTERFACE=$(detect_out_interface)
+    WG_OUT_INTERFACE=$(detect_out_interface) || true
     [[ -n $WG_OUT_INTERFACE ]] || die "Could not detect the default outbound network interface."
     SERVER_CONFIG="/etc/wireguard/${WG_INTERFACE}.conf"
 
     mkdir -p "$BASE_DIR" "$USERS_DIR" /etc/wireguard
     chmod 700 "$BASE_DIR" "$USERS_DIR" /etc/wireguard
+    # Saved before anything else is changed, so uninstall can clean up a failed install.
+    write_state
 
     local server_private server_public
     server_private=$(wg genkey)
@@ -500,7 +535,6 @@ CONFIG
 
     enable_forwarding
 
-    write_state
     printf '%s\n' "$server_public" > "$BASE_DIR/server-public.key"
     chmod 600 "$BASE_DIR/server-public.key"
 
@@ -509,7 +543,8 @@ CONFIG
     systemctl enable --now "wg-quick@${WG_INTERFACE}.service"
     interface_is_up || die "WireGuard service did not start successfully. Check: systemctl status wg-quick@${WG_INTERFACE}"
     if (( WG_ENCRYPTED_DNS )); then
-        setup_resolver
+        ( setup_resolver ) ||
+            die "WireGuard is running, but its encrypted DNS resolver is not. Fix the error above, then run: sudo $PROGRAM encrypted-dns on"
     fi
 
     info ""
@@ -589,16 +624,76 @@ show_qr() {
     printf 'Keep both files private; they contain the client private key.\n'
 }
 
+# The AllowedIPs of a client profile, which decide what the client sends into the tunnel.
+client_allowed_ips() {
+    case $1 in
+        # ::/0 keeps IPv6 from bypassing the VPN; the server drops it.
+        full)  printf '0.0.0.0/0, ::/0\n' ;;
+        split) printf '%s\n' "$WG_SUBNET" ;;
+        *)     die "Tunnel type must be full or split." ;;
+    esac
+}
+
+# The DNS servers for a profile with these AllowedIPs. Prints nothing for a split tunnel,
+# which leaves the device's own DNS alone.
+client_dns() {
+    if [[ $1 == *0.0.0.0/0* ]]; then
+        printf '%s\n' "$WG_DNS"
+    fi
+}
+
 cmd_add() {
     require_root
     load_state
     acquire_lock
 
-    local username=${1:-}
-    [[ -n $username ]] || die "Usage: sudo $PROGRAM add <username>"
+    local username="" tunnel="" reachable="" allowed_ips dns dns_line=""
+    while (( $# )); do
+        case $1 in
+            --tunnel)
+                [[ $# -ge 2 ]] || die "--tunnel requires a value: full or split."
+                tunnel=$2
+                [[ -n $tunnel ]] || die "Tunnel type must be full or split."
+                shift 2
+                ;;
+            --reachable)
+                [[ $# -ge 2 && -n $2 ]] || die "--reachable requires a value: yes or no."
+                reachable=$2
+                shift 2
+                ;;
+            -*)
+                die "Unknown add option: $1"
+                ;;
+            *)
+                [[ -z $username ]] || die "Unexpected argument: $1"
+                username=$1
+                shift
+                ;;
+        esac
+    done
+    [[ -n $username ]] || die "Usage: sudo $PROGRAM add <username> [--tunnel full|split] [--reachable yes|no]"
     validate_username "$username"
     [[ ! -e $USERS_DIR/$username ]] || die "User already exists: $username"
     interface_is_up || die "WireGuard interface $WG_INTERFACE is down."
+
+    if [[ -z $tunnel && -t 0 ]]; then
+        info "Tunnel type:"
+        info "  full   all of the client's traffic goes through the VPN"
+        info "  split  only traffic for $WG_SUBNET goes through the VPN"
+        read -r -p "full or split [full]: " tunnel
+    fi
+    tunnel=${tunnel:-full}
+    allowed_ips=$(client_allowed_ips "$tunnel")
+    dns=$(client_dns "$allowed_ips")
+    if [[ -n $dns ]]; then
+        dns_line=$'\n'"DNS = $dns"
+    fi
+
+    if [[ -z $reachable && -t 0 ]]; then
+        read -r -p "Can other VPN clients connect to this device? yes or no [no]: " reachable
+    fi
+    reachable=${reachable:-no}
+    [[ $reachable == yes || $reachable == no ]] || die "Reachable must be yes or no."
 
     local ip user_dir private_key public_key psk server_public
     ip=$(find_free_ip) || die "No free client addresses remain in $WG_SUBNET."
@@ -621,14 +716,13 @@ cmd_add() {
     cat > "$user_dir/${username}.conf" <<CLIENT
 [Interface]
 PrivateKey = $private_key
-Address = $ip/32
-DNS = $WG_DNS
+Address = $ip/32$dns_line
 
 [Peer]
 PublicKey = $server_public
 PresharedKey = $psk
 Endpoint = $WG_ENDPOINT
-AllowedIPs = 0.0.0.0/0, ::/0
+AllowedIPs = $allowed_ips
 PersistentKeepalive = 25
 CLIENT
     chmod 600 "$user_dir/${username}.conf"
@@ -637,10 +731,18 @@ CLIENT
     wg set "$WG_INTERFACE" peer "$public_key" preshared-key "$user_dir/preshared.key" allowed-ips "$ip/32"
     append_peer_block "$username" "$public_key" "$psk" "$ip"
     generate_qr_png "$username"
+
+    if [[ $reachable == yes ]]; then
+        : > "$user_dir/reachable"
+    fi
+    PENDING_IP=$ip
+    write_hooks
+    apply_firewall_rules add < <(client_firewall_rules)
     PENDING_USER=""
     PENDING_KEY=""
+    PENDING_IP=""
 
-    info "Added user '$username' with address $ip."
+    info "Added user '$username' with address $ip ($tunnel tunnel, reachable by other clients: $reachable)."
     show_qr "$username"
 }
 
@@ -661,6 +763,12 @@ cmd_delete() {
     remove_peer_block "$username"
     if interface_is_up; then
         wg set "$WG_INTERFACE" peer "$public_key" remove
+    fi
+    if [[ -e $user_dir/reachable ]]; then
+        # The address is reused, so the next client must not inherit this rule.
+        apply_firewall_rules delete < <(reachable_rule "$(<"$user_dir/ip")")
+        rm -f -- "$user_dir/reachable"
+        write_hooks
     fi
     rm -rf -- "$user_dir"
 
@@ -882,7 +990,7 @@ cmd_qr() {
     [[ -d $USERS_DIR/$username ]] || die "Unknown user: $username"
     generate_qr_png "$username"
     show_qr "$username"
-    if ! grep -Eq '^AllowedIPs[[:space:]]*=.*::/0' "$USERS_DIR/$username/${username}.conf"; then
+    if grep -Eq '^AllowedIPs[[:space:]]*=[[:space:]]*0\.0\.0\.0/0[[:space:]]*$' "$USERS_DIR/$username/${username}.conf"; then
         info "This profile predates 1.1.1 and does not route IPv6 through the tunnel."
         info "Edit the client's AllowedIPs line to: AllowedIPs = 0.0.0.0/0, ::/0"
     fi
@@ -904,30 +1012,38 @@ cmd_dns() {
     set_client_dns "$dns"
 }
 
-# Saves the DNS setting and rewrites the DNS line of every client profile.
+# Saves the DNS setting and rewrites the DNS line of every client profile (see client_dns).
 set_client_dns() {
     WG_DNS=$1
     write_state
 
-    local user_dir username config tmp count=0
+    local user_dir username config tmp dns count=0 own_dns=0
     for user_dir in "$USERS_DIR"/*; do
         [[ -d $user_dir ]] || continue
         username=${user_dir##*/}
         config="$user_dir/${username}.conf"
         [[ -r $config ]] || continue
+        dns=$(client_dns "$(grep '^AllowedIPs' "$config")")
         tmp=$(mktemp "$user_dir/.config.XXXXXX")
-        awk -v dns="$WG_DNS" '
-            /^DNS[[:space:]]*=/ { if (!done) print "DNS = " dns; done=1; next }
-            /^\[Peer\]/ && !done { print "DNS = " dns; print ""; done=1 }
+        awk -v dns="$dns" '
+            /^DNS[[:space:]]*=/ { if (dns != "" && !done) print "DNS = " dns; done=1; next }
+            /^\[Peer\]/ && dns != "" && !done { print "DNS = " dns; print ""; done=1 }
             { print }
         ' "$config" > "$tmp"
         chmod 600 "$tmp"
         mv -f "$tmp" "$config"
         generate_qr_png "$username"
-        count=$(( count + 1 ))
+        if [[ -n $dns ]]; then
+            count=$(( count + 1 ))
+        else
+            own_dns=$(( own_dns + 1 ))
+        fi
     done
 
     info "Updated DNS to '$WG_DNS' in $count client profile(s)."
+    if (( own_dns )); then
+        info "$own_dns split tunnel profile(s) have no DNS line; those devices use their own DNS."
+    fi
     info "Existing devices must re-import the updated profile or change DNS locally before reconnecting."
 }
 
@@ -943,7 +1059,7 @@ cmd_doctor() {
     require_root
     load_state
 
-    local failures=0 detected_out peer_count recent_count now handshake
+    local failures=0 resolver_failures=0 detected_out peer_count recent_count now handshake
     printf 'WireGuard network diagnostics\n\n'
 
     if interface_is_up; then
@@ -992,7 +1108,7 @@ cmd_doctor() {
             check_ok "Encrypted DNS resolver $(resolver_unit) is running on ${WG_SERVER_ADDRESS%/*}."
         else
             check_fail "Encrypted DNS resolver $(resolver_unit) is not running."
-            failures=$(( failures + 1 ))
+            resolver_failures=1
         fi
     fi
 
@@ -1016,8 +1132,11 @@ cmd_doctor() {
 
     if (( failures > 0 )); then
         printf '\nFound %s network problem(s). Run: sudo %s repair-network\n' "$failures" "$PROGRAM"
-        return 1
     fi
+    if (( resolver_failures )); then
+        printf '\nThe DNS resolver is down. Run: sudo %s encrypted-dns on\n' "$PROGRAM"
+    fi
+    (( failures == 0 && resolver_failures == 0 )) || return 1
     printf '\nNo basic server-side forwarding problem was detected.\n'
 }
 
@@ -1052,7 +1171,10 @@ cmd_encrypted_dns() {
 
     case ${1:-} in
         on)
-            (( ! WG_ENCRYPTED_DNS )) || die "Encrypted DNS is already on."
+            # When the setting is on but the resolver is not running, set it up again.
+            if (( WG_ENCRYPTED_DNS )) && systemctl is-active --quiet "$(resolver_unit)"; then
+                die "Encrypted DNS is already on."
+            fi
             install_resolver_packages
             WG_ENCRYPTED_DNS=1
             setup_resolver
@@ -1061,7 +1183,7 @@ cmd_encrypted_dns() {
             fi
             write_hooks
             set_client_dns "${WG_SERVER_ADDRESS%/*}"
-            info "Clients now resolve through ${WG_SERVER_ADDRESS%/*}, which forwards over DNS-over-TLS."
+            info "Full tunnel clients now resolve through ${WG_SERVER_ADDRESS%/*}, which forwards over DNS-over-TLS."
             ;;
         off)
             (( WG_ENCRYPTED_DNS )) || die "Encrypted DNS is already off."
@@ -1075,6 +1197,56 @@ cmd_encrypted_dns() {
             die "Usage: sudo $PROGRAM encrypted-dns on|off"
             ;;
     esac
+}
+
+cmd_uninstall() {
+    require_root
+    load_state
+    acquire_lock
+
+    local assume_yes=0 answer="" user_dir count=0
+    while (( $# )); do
+        case $1 in
+            -y|--yes) assume_yes=1; shift ;;
+            *)        die "Unknown uninstall option: $1" ;;
+        esac
+    done
+
+    for user_dir in "$USERS_DIR"/*; do
+        [[ ! -d $user_dir ]] || count=$(( count + 1 ))
+    done
+    info "This stops $WG_INTERFACE and permanently deletes the server key and $count user(s) with their keys and profiles."
+    if (( ! assume_yes )); then
+        [[ -t 0 ]] || die "Pass --yes to uninstall without a prompt."
+        read -r -p "Type yes to continue: " answer
+        [[ $answer == yes ]] || die "Cancelled. Nothing was changed."
+    fi
+
+    systemctl disable --now "wg-quick@${WG_INTERFACE}.service" || true
+    if interface_is_up; then
+        # The service does not own an interface that was started by hand.
+        wg-quick down "$WG_INTERFACE" || true
+    fi
+    ! interface_is_up || die "$WG_INTERFACE is still up, so no files were deleted. Stop it, then run uninstall again."
+
+    # PostDown normally removed these already; this covers rules it left behind.
+    apply_firewall_rules delete < <(firewall_rules)
+    close_host_firewall
+    # Also when the setting is off: a failed "encrypted-dns on" leaves these files.
+    if [[ -e /etc/systemd/system/$(resolver_unit) || -e $(resolver_conf) ]]; then
+        remove_resolver
+    fi
+
+    # The settings go last, so an interrupted uninstall can be run again.
+    rm -f -- "$SERVER_CONFIG" "$FORWARD_SYSCTL"
+    rm -rf -- "$USERS_DIR"
+    rm -rf -- "$BASE_DIR"
+
+    info "Uninstalled. Left in place:"
+    info "  - installed packages (wireguard-tools, qrencode, iptables and, if used, unbound)"
+    info "  - IPv4 forwarding until the next reboot, in case something else needs it."
+    info "    To turn it off now: sudo sysctl -w net.ipv4.ip_forward=0"
+    info "  - this script: ${BASH_SOURCE[0]}"
 }
 
 print_config() {
@@ -1097,7 +1269,7 @@ $PROGRAM $VERSION - WireGuard server and user manager
 
 Usage:
   sudo $PROGRAM install --endpoint <host-or-ip> [options]
-  sudo $PROGRAM add <username>
+  sudo $PROGRAM add <username> [--tunnel full|split] [--reachable yes|no]
   sudo $PROGRAM delete <username>
   sudo $PROGRAM list
   sudo $PROGRAM traffic [username]
@@ -1109,6 +1281,7 @@ Usage:
   sudo $PROGRAM doctor
   sudo $PROGRAM repair-network
   sudo $PROGRAM config
+  sudo $PROGRAM uninstall [--yes]
 
 Install options:
   --endpoint <value>    Public hostname or IP. A :port suffix is accepted.
@@ -1116,11 +1289,18 @@ Install options:
   --subnet <x.x.x.0/24> Private client subnet (default: $DEFAULT_SUBNET).
   --dns <servers>       Comma-separated client DNS values (default: $DEFAULT_DNS).
   --interface <name>    WireGuard interface (default: $DEFAULT_INTERFACE).
-  --encrypted-dns       Run a DNS-over-TLS resolver on the server and point clients at it.
+  --encrypted-dns       Run a DNS-over-TLS resolver on the server for full tunnel clients.
+
+Add options:
+  --tunnel full|split   full: all client traffic uses the VPN. split: only the tunnel
+                        subnet does. Asked in a terminal; otherwise full.
+  --reachable yes|no    Whether other VPN clients can connect to this device. Asked in
+                        a terminal; otherwise no.
 
 Examples:
   sudo $PROGRAM install --endpoint vpn.example.com
   sudo $PROGRAM add alice
+  sudo $PROGRAM add bob --tunnel split
   sudo $PROGRAM traffic alice
   sudo $PROGRAM active 300
   sudo $PROGRAM qr alice
@@ -1148,6 +1328,7 @@ WireGuard Manager
 11) Diagnose tunneling
 12) Repair forwarding/NAT
 13) Turn encrypted DNS on or off
+14) Uninstall
 0) Exit
 MENU
     local choice value endpoint
@@ -1190,6 +1371,7 @@ MENU
             read -r -p "Encrypted DNS (on/off): " value
             cmd_encrypted_dns "$value"
             ;;
+        14) cmd_uninstall ;;
         0) exit 0 ;;
         *) die "Invalid selection." ;;
     esac
@@ -1222,6 +1404,7 @@ main() {
         doctor|diagnose) cmd_doctor "$@" ;;
         repair-network|repair) cmd_repair_network "$@" ;;
         config)       print_config "$@" ;;
+        uninstall)    cmd_uninstall "$@" ;;
         help|-h|--help) usage ;;
         *)
             usage >&2
