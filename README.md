@@ -74,7 +74,7 @@ Running `sudo wg-manager` with no arguments in a terminal opens a numbered menu 
 | `active [seconds]` | | Users with a handshake in the last N seconds (default 180). |
 | `qr <username>` | | Regenerate the QR PNG and print the QR code and file paths. |
 | `dns "<server1, server2>"` | | Change the DNS line in every full tunnel client config and regenerate the QR images. Split tunnel profiles have no DNS line (see [Full and split tunnel](#full-and-split-tunnel)). Devices must re-import their profile. |
-| `encrypted-dns on\|off` | | Start or stop the DNS-over-TLS resolver on the server and point every client profile at it (or back at `1.1.1.1, 1.0.0.1`; split tunnel profiles go back to the device's own DNS). `on` also sets the resolver up again if it should be running but is not. Devices must re-import their profile. |
+| `encrypted-dns on\|off` | | Start or stop the DNS-over-TLS resolver on the server and point every full tunnel profile at it (or back at `1.1.1.1, 1.0.0.1`). Split tunnel profiles keep the device's own DNS. `on` also sets the resolver up again if it should be running but is not. Devices must re-import their profile. |
 | `doctor` | `diagnose` | Check that the interface is up, forwarding is on, the outbound interface has not changed, every firewall rule exists and, with encrypted DNS, the resolver is running. Exits non-zero if something is missing. |
 | `repair-network` | `repair` | Re-detect the outbound interface, rewrite the `PostUp`/`PostDown` firewall rules, re-enable forwarding and restart the interface. |
 | `config` | | Print the saved settings and whether the interface is up. |
@@ -90,7 +90,7 @@ Install options:
 | `--subnet <x.x.x.0/24>` | `10.66.66.0/24` | Must be a private (RFC 1918) /24. The server takes `.1`, clients get `.2` to `.254`. |
 | `--dns <servers>` | `1.1.1.1, 1.0.0.1` | Comma-separated DNS servers written into client configs. |
 | `--interface <name>` | `wg0` | WireGuard interface name. |
-| `--encrypted-dns` | off | Run a DNS-over-TLS resolver on the server and give clients its tunnel address as DNS. Cannot be combined with `--dns`. |
+| `--encrypted-dns` | off | Run a DNS-over-TLS resolver on the server and give full tunnel clients its tunnel address as DNS. Cannot be combined with `--dns`. |
 
 Usernames are 1 to 32 characters: letters, digits, `.`, `_` and `-`, starting with a letter or digit.
 
@@ -122,7 +122,7 @@ Traffic counters come from the kernel and reset when the interface is restarted 
 Things to know about `split`:
 
 - It covers the tunnel subnet only, not the server's LAN or VPC. To reach that as well, add its subnet to `AllowedIPs` in the profile.
-- The profile has no `DNS` line, so the device keeps using its own DNS and names on the local network still resolve. The exception is [encrypted DNS](#encrypted-dns): that resolver is inside the tunnel, so split profiles use it too, for all names.
+- The profile has no `DNS` line, so the device keeps using its own DNS and names on the local network still resolve. This also holds with [encrypted DNS](#encrypted-dns) on: a split client's lookups do not pass through the server, so there is nothing to hide from its network.
 - It is a client setting, not a restriction. The user can change `AllowedIPs` on the device and send all traffic through the server.
 
 To change an existing user, edit `AllowedIPs` in `/etc/wireguard/wg-manager/users/<name>/<name>.conf` (for split, also remove the `DNS` line), run `sudo wg-manager qr <name>` and re-import the profile.
@@ -166,7 +166,7 @@ With `--encrypted-dns` at install, or `sudo wg-manager encrypted-dns on` later, 
 
 - It listens only on the server's tunnel address (`10.66.66.1` by default) and answers only the tunnel subnet. It is not reachable from the internet.
 - It forwards every query over DNS-over-TLS (port 853) to Cloudflare (`1.1.1.1`, `1.0.0.1`) and Quad9 (`9.9.9.9`, `149.112.112.112`), checking their certificates.
-- Client profiles get `DNS = 10.66.66.1`. Existing devices keep their old DNS until they re-import the profile (`sudo wg-manager qr <name>`).
+- Full tunnel profiles get `DNS = 10.66.66.1`. Existing devices keep their old DNS until they re-import the profile (`sudo wg-manager qr <name>`).
 - The interface's `PostUp` adds two INPUT rules that allow port 53 from the tunnel interface only.
 - The distribution's own `unbound.service` is disabled if the package was installed by this script. If `unbound` was already installed, it is left alone.
 
@@ -235,7 +235,7 @@ If you run it on one of the untested systems, an issue with the result (working 
 
 ### 1.3.0
 
-- `add` asks whether the user gets a full or split tunnel, or takes `--tunnel full|split` (see [Full and split tunnel](#full-and-split-tunnel)). Without a terminal it uses `full`, as before. Split tunnel profiles leave the device's DNS alone unless encrypted DNS is on.
+- `add` asks whether the user gets a full or split tunnel, or takes `--tunnel full|split` (see [Full and split tunnel](#full-and-split-tunnel)). Without a terminal it uses `full`, as before. Split tunnel profiles leave the device's DNS alone.
 - `add` asks whether other clients can reach the new device, or takes `--reachable yes|no`. Without a terminal it uses `no`. The server now rejects traffic between clients otherwise (see [Upgrading](#upgrading)).
 - `uninstall` command.
 - `encrypted-dns on` sets the resolver up again when it is not running. Before, a resolver failure during `install --encrypted-dns` could only be fixed by turning it off and on.

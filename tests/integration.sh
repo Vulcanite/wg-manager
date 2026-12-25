@@ -78,6 +78,9 @@ check_not "encrypted-dns on again refuses"             "$WGM" encrypted-dns on
 # --- users and tunnel types
 check "add a full tunnel user"  "$WGM" add full --tunnel full
 check "add answers the prompts"  bash -c "printf 'split\nyes\n' | script -qec '$WGM add split' /dev/null"
+users=/etc/wireguard/wg-manager/users
+check     "full profile uses the encrypted resolver" grep -qx 'DNS = 10.66.66.1' "$users/full/full.conf"
+check_not "split profile has no DNS line"            grep '^DNS' "$users/split/split.conf"
 check "full client connects"    add_client full 1
 check "split client connects"   add_client split 2
 # -I sends through the tunnel; without it the host answers 10.66.66.1 over the veth link.
@@ -106,10 +109,7 @@ check_not "doctor notices a missing rule"      "$WGM" doctor
 check     "repair-network"                     "$WGM" repair-network
 check     "doctor passes after repair"         "$WGM" doctor
 check     "reachable survives the restart"     iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
-split_conf=/etc/wireguard/wg-manager/users/split/split.conf
-check     "split profile uses the encrypted resolver" grep -qx 'DNS = 10.66.66.1' "$split_conf"
 check     "encrypted-dns off"                  "$WGM" encrypted-dns off
-check_not "split profile now has no DNS line"  grep '^DNS' "$split_conf"
 check     "delete a reachable client"          "$WGM" delete split
 check_not "its address is closed again"        iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
 check     "add a reachable user for uninstall" "$WGM" add last --reachable yes

@@ -186,9 +186,7 @@ sandbox 'cmd_dns 9.9.9.9' >/dev/null
 expect_eq "dns changes keep the split tunnel" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
 expect_eq "dns updates full but not split"    "$(dns_line dave)|$(dns_line erin)" "DNS = 9.9.9.9|"
 sandbox 'cmd_dns 10.66.66.1' >/dev/null
-expect_eq "the tunnel's resolver goes to both" "$(dns_line dave)|$(dns_line erin)" "DNS = 10.66.66.1|DNS = 10.66.66.1"
-sandbox 'cmd_dns 9.9.9.9' >/dev/null
-expect_eq "leaving that resolver clears split" "$(dns_line dave)|$(dns_line erin)" "DNS = 9.9.9.9|"
+expect_eq "the server's resolver goes to full only" "$(dns_line dave)|$(dns_line erin)" "DNS = 10.66.66.1|"
 
 # dave has 10.66.66.2 and erin 10.66.66.3; neither was made reachable.
 hook_accepts() { grep '^PostUp' "$TMP/server.conf" | grep -c -- "-I FORWARD -i %i -o %i -d $1/32 -j ACCEPT"; }

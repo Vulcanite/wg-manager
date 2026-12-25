@@ -634,10 +634,10 @@ client_allowed_ips() {
     esac
 }
 
-# The DNS servers for a profile with these AllowedIPs, or nothing to leave the device's
-# own DNS alone. A split tunnel only gets a resolver that is inside the tunnel.
+# The DNS servers for a profile with these AllowedIPs. Prints nothing for a split tunnel,
+# which leaves the device's own DNS alone.
 client_dns() {
-    if [[ $1 == *0.0.0.0/0* || $WG_DNS == "${WG_SERVER_ADDRESS%/*}" ]]; then
+    if [[ $1 == *0.0.0.0/0* ]]; then
         printf '%s\n' "$WG_DNS"
     fi
 }
@@ -1183,7 +1183,7 @@ cmd_encrypted_dns() {
             fi
             write_hooks
             set_client_dns "${WG_SERVER_ADDRESS%/*}"
-            info "Clients now resolve through ${WG_SERVER_ADDRESS%/*}, which forwards over DNS-over-TLS."
+            info "Full tunnel clients now resolve through ${WG_SERVER_ADDRESS%/*}, which forwards over DNS-over-TLS."
             ;;
         off)
             (( WG_ENCRYPTED_DNS )) || die "Encrypted DNS is already off."
@@ -1289,7 +1289,7 @@ Install options:
   --subnet <x.x.x.0/24> Private client subnet (default: $DEFAULT_SUBNET).
   --dns <servers>       Comma-separated client DNS values (default: $DEFAULT_DNS).
   --interface <name>    WireGuard interface (default: $DEFAULT_INTERFACE).
-  --encrypted-dns       Run a DNS-over-TLS resolver on the server and point clients at it.
+  --encrypted-dns       Run a DNS-over-TLS resolver on the server for full tunnel clients.
 
 Add options:
   --tunnel full|split   full: all client traffic uses the VPN. split: only the tunnel
