@@ -75,7 +75,9 @@ Running `sudo wg-manager` with no arguments in a terminal opens a numbered menu 
 | `qr <username>` | | Regenerate the QR PNG and print the QR code and file paths. |
 | `dns "<server1, server2>"` | | Change the DNS line in every full tunnel client config and regenerate the QR images. Split tunnel profiles have no DNS line (see [Full and split tunnel](#full-and-split-tunnel)). Devices must re-import their profile. |
 | `encrypted-dns on\|off` | | Start or stop the DNS-over-TLS resolver on the server and point every full tunnel profile at it (or back at `1.1.1.1, 1.0.0.1`). Split tunnel profiles keep the device's own DNS. `on` also sets the resolver up again if it should be running but is not. Devices must re-import their profile. |
-| `doctor` | `diagnose` | Check that the interface is up, forwarding is on, the outbound interface has not changed, every firewall rule exists and, with encrypted DNS, the resolver is running. Exits non-zero if something is missing. |
+| `audit on\|off` | | Start or stop recording when users connect. `off` also deletes the recorded entries. See [Audit log](#audit-log). |
+| `audit [username]` | | Show when each user, or one user, connected and was last seen. |
+| `doctor` | `diagnose` | Check that the interface is up, forwarding is on, the outbound interface has not changed, every firewall rule exists and, with encrypted DNS or the audit log on, those are running. Exits non-zero if something is missing. |
 | `repair-network` | `repair` | Re-detect the outbound interface, rewrite the `PostUp`/`PostDown` firewall rules, re-enable forwarding and restart the interface. |
 | `config` | | Print the saved settings and whether the interface is up. |
 | `uninstall [--yes]` | | Stop the tunnel and delete the server config, all users and their keys, the firewall rules and the DNS resolver. Asks first; `--yes` skips the question. See [Uninstall](#uninstall). |
@@ -103,6 +105,7 @@ Usernames are 1 to 32 characters: letters, digits, `.`, `_` and `-`, starting wi
 | `/etc/wireguard/wg-manager/server-public.key` | Server public key |
 | `/etc/wireguard/wg-manager/users/<name>/` | `private.key`, `public.key`, `preshared.key`, `ip`, `reachable` (only if other clients can reach it), `<name>.conf` (client config) and `<name>.png` (QR code) |
 | `/etc/unbound/wg-manager-<interface>.conf`, `/etc/systemd/system/wg-manager-dns-<interface>.service` | The encrypted DNS resolver, when it is on |
+| `/var/log/wg-manager/`, `/etc/systemd/system/wg-manager-audit.service` and `.timer` | The audit log, when it is on |
 | `/etc/sysctl.d/99-wireguard-forward.conf` | `net.ipv4.ip_forward = 1` |
 | `/run/wg-manager.lock` | Lock directory held while a command that changes state is running |
 
@@ -172,6 +175,35 @@ With `--encrypted-dns` at install, or `sudo wg-manager encrypted-dns on` later, 
 
 The resolver uses about 20 MB of RAM. `encrypted-dns off` stops and removes it and sets client DNS back to the default; the `unbound` package stays installed.
 
+## Audit log
+
+`sudo wg-manager audit on` records when each user connects and disconnects. It is off by default. `sudo wg-manager audit` shows the result, in the server's time zone:
+
+```
+USER                             CONNECTED            LAST SEEN
+-------------------------------- -------------------  -------------------
+laptop                           2026-12-25 09:10:44  2026-12-25 14:53:24
+phone                            2026-12-25 14:58:03  still connected
+```
+
+The entries are JSON Lines, one object per event, with the time in epoch seconds:
+
+```json
+{"time":1798210683,"event":"connected","user":"phone"}
+{"time":1798213280,"event":"disconnected","user":"phone"}
+```
+
+They are in `/var/log/wg-manager/audit-<date>.jsonl`, one file per UTC day, readable only by root. Files are deleted after 30 days. Only the username and the time are recorded: no IP addresses, traffic or DNS lookups.
+
+How it works, and what follows from that:
+
+- WireGuard does not report connections, so a systemd timer (`wg-manager-audit.timer`) checks the latest handshakes once a minute. A new connection shows up within about a minute, with the time of its handshake.
+- WireGuard has no disconnect either. A user counts as disconnected after 5 minutes without a handshake, and the entry has the time of the last one.
+- A phone that sleeps for longer than that shows up as several connections.
+- Users who are already connected when you turn it on are recorded from their latest handshake.
+- Deleted users stay in the log until their entries expire.
+- The timer runs the script as root, so `audit on` refuses a copy that users other than root can change. Install the script as shown in [Install](#install) first.
+
 ## Upgrading
 
 Replace the script with the new version. Settings and users are kept. From 1.2.0 the interface's `PostUp` also opens the UDP port in iptables; to get that on an existing install, run `sudo wg-manager repair-network` once (it restarts the interface, so connected clients reconnect).
@@ -184,7 +216,7 @@ From 1.3.0 traffic between clients is rejected unless the receiving client is re
 sudo wg-manager uninstall
 ```
 
-This permanently deletes the server key and every user's keys and profiles. It stops the interface, removes the firewall rules (including the UFW or firewalld port), the DNS resolver and the forwarding setting, and works after an install that failed halfway. If the interface cannot be stopped, it deletes nothing.
+This permanently deletes the server key and every user's keys and profiles. It stops the interface, removes the firewall rules (including the UFW or firewalld port), the DNS resolver, the audit log and the forwarding setting, and works after an install that failed halfway. If the interface cannot be stopped, it deletes nothing.
 
 It leaves these in place:
 
@@ -198,6 +230,7 @@ It leaves these in place:
 - The script runs as root. Install it owned by root and not writable by other users (the install line above does this).
 - The server keeps every client's private key, pre-shared key, config and QR image under `/etc/wireguard/wg-manager/users`. Anyone with root on the server can read them and connect as that user. `delete` removes them. Keys are not generated on the client device.
 - The client config and QR code contain the client's private key. `add` and `qr` print the QR code to the terminal, so mind screen sharing and terminal logs. Send `.conf` files over a private channel.
+- The audit log is off by default. When it is on, root on the server can see when each user was connected during the last 30 days.
 - Each user gets their own pre-shared key in addition to the key pair.
 - Full tunnel profiles route `0.0.0.0/0, ::/0` through the tunnel. The server is IPv4-only, so IPv6 traffic from a connected client goes into the tunnel and is dropped there instead of leaving over the local network. See [IPv6](#ipv6).
 - Firewall changes made by the script:
@@ -213,9 +246,9 @@ This table separates what has been run from what has only been read.
 
 | Environment | What was checked | Result |
 |---|---|---|
-| Ubuntu 24.04, Oracle Cloud VM, kernel 6.17 | 1.1.1 runs the live `wg0`. 1.2.0 was installed there as a second instance (`wg9`, its own port and subnet) with `--encrypted-dns`, with a client in a network namespace on the same host connected through a veth pair. Checked: handshake, internet through NAT, DNS over UDP and TCP through the resolver, upstream traffic only on port 853, resolver not reachable from outside, `add` (including rollback after a failure), `delete`, `list`, `traffic`, `encrypted-dns off`/`on` with the interface up, `repair-network`, `doctor`, resolver surviving an interface restart, and a fresh `unbound` install leaving the distribution's `unbound.service` disabled. Removed afterwards; iptables matched the state before the test. | Pass. The client did not come in over the internet (the cloud security list only allows the live port), so the cloud firewall path was not part of this test. |
-| `tests/run.sh` | Validators, endpoint parsing, peer block removal, firewall rule and hook generation, and `add`, `qr`, `dns`, `doctor`, `encrypted-dns` and `uninstall` with system commands replaced. Runs in CI. | Pass |
-| `tests/integration.sh`, Ubuntu 24.04 container with systemd | 1.3.0 for real: install with a failing resolver and its recovery, a full and a split tunnel client connecting from network namespaces, reachable and unreachable clients, `delete`, `doctor`, `repair-network`, `uninstall`, and installing again. Runs in CI on a GitHub runner. | Pass |
+| Ubuntu 24.04, Oracle Cloud VM, kernel 6.17 | 1.3.0 runs the live `wg0`, upgraded from 1.2.0. 1.2.0 was installed there as a second instance (`wg9`, its own port and subnet) with `--encrypted-dns`, with a client in a network namespace on the same host connected through a veth pair. Checked: handshake, internet through NAT, DNS over UDP and TCP through the resolver, upstream traffic only on port 853, resolver not reachable from outside, `add` (including rollback after a failure), `delete`, `list`, `traffic`, `encrypted-dns off`/`on` with the interface up, `repair-network`, `doctor`, resolver surviving an interface restart, and a fresh `unbound` install leaving the distribution's `unbound.service` disabled. Removed afterwards; iptables matched the state before the test. | Pass. The client did not come in over the internet (the cloud security list only allows the live port), so the cloud firewall path was not part of this test. |
+| `tests/run.sh` | Validators, endpoint parsing, peer block removal, firewall rule and hook generation, and `add`, `qr`, `dns`, `doctor`, `encrypted-dns`, `audit` and `uninstall` with system commands replaced. Runs in CI. | Pass |
+| `tests/integration.sh`, Ubuntu 24.04 container with systemd | 1.4.0 for real: install with a failing resolver and its recovery, a full and a split tunnel client connecting from network namespaces, reachable and unreachable clients, the audit log and its timer, `delete`, `doctor`, `repair-network`, `uninstall`, and installing again. Runs in CI on a GitHub runner. | Pass |
 | `bash -n`, ShellCheck | Run in CI on every push (`.github/workflows/lint.yml`) | Pass |
 | Debian | apt path, same as Ubuntu | Untested |
 | Fedora / RHEL / Rocky / Alma | dnf path | Untested. On RHEL-family systems `qrencode` may need EPEL, which the dnf path does not enable. With firewalld active, its own forward rules may block client traffic even though the iptables rules are present. |
@@ -232,6 +265,10 @@ If you run it on one of the untested systems, an issue with the result (working 
 - The encrypted DNS resolver has only been run on Ubuntu. On other distributions the `unbound` user and AppArmor/SELinux policy may differ.
 
 ## Changes
+
+### 1.4.0
+
+- Audit log: `audit on` records when each user connects and was last seen, for 30 days; `audit` shows it (see [Audit log](#audit-log)). Off by default.
 
 ### 1.3.0
 
