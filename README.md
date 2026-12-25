@@ -73,8 +73,8 @@ Running `sudo wg-manager` with no arguments in a terminal opens a numbered menu 
 | `traffic-user <username>` | `user-traffic` | Traffic, last handshake and latest endpoint for one user. |
 | `active [seconds]` | | Users with a handshake in the last N seconds (default 180). |
 | `qr <username>` | | Regenerate the QR PNG and print the QR code and file paths. |
-| `dns "<server1, server2>"` | | Change the DNS line in every client config and regenerate the QR images. Devices must re-import their profile. |
-| `encrypted-dns on\|off` | | Start or stop the DNS-over-TLS resolver on the server and point every client profile at it (or back at `1.1.1.1, 1.0.0.1`). `on` also sets the resolver up again if it should be running but is not. Devices must re-import their profile. |
+| `dns "<server1, server2>"` | | Change the DNS line in every full tunnel client config and regenerate the QR images. Split tunnel profiles have no DNS line (see [Full and split tunnel](#full-and-split-tunnel)). Devices must re-import their profile. |
+| `encrypted-dns on\|off` | | Start or stop the DNS-over-TLS resolver on the server and point every client profile at it (or back at `1.1.1.1, 1.0.0.1`; split tunnel profiles go back to the device's own DNS). `on` also sets the resolver up again if it should be running but is not. Devices must re-import their profile. |
 | `doctor` | `diagnose` | Check that the interface is up, forwarding is on, the outbound interface has not changed, every firewall rule exists and, with encrypted DNS, the resolver is running. Exits non-zero if something is missing. |
 | `repair-network` | `repair` | Re-detect the outbound interface, rewrite the `PostUp`/`PostDown` firewall rules, re-enable forwarding and restart the interface. |
 | `config` | | Print the saved settings and whether the interface is up. |
@@ -122,10 +122,10 @@ Traffic counters come from the kernel and reset when the interface is restarted 
 Things to know about `split`:
 
 - It covers the tunnel subnet only, not the server's LAN or VPC. To reach that as well, add its subnet to `AllowedIPs` in the profile.
-- The profile still has a `DNS` line, so the device uses those DNS servers for all names while connected. With the default `1.1.1.1, 1.0.0.1` the queries go out directly, not through the tunnel. Names that only the local network's DNS knows may not resolve; remove the `DNS` line on the device if that matters.
+- The profile has no `DNS` line, so the device keeps using its own DNS and names on the local network still resolve. The exception is [encrypted DNS](#encrypted-dns): that resolver is inside the tunnel, so split profiles use it too, for all names.
 - It is a client setting, not a restriction. The user can change `AllowedIPs` on the device and send all traffic through the server.
 
-To change an existing user, edit `AllowedIPs` in `/etc/wireguard/wg-manager/users/<name>/<name>.conf`, run `sudo wg-manager qr <name>` and re-import the profile.
+To change an existing user, edit `AllowedIPs` in `/etc/wireguard/wg-manager/users/<name>/<name>.conf` (for split, also remove the `DNS` line), run `sudo wg-manager qr <name>` and re-import the profile.
 
 ## Reaching other clients
 
@@ -235,7 +235,7 @@ If you run it on one of the untested systems, an issue with the result (working 
 
 ### 1.3.0
 
-- `add` asks whether the user gets a full or split tunnel, or takes `--tunnel full|split` (see [Full and split tunnel](#full-and-split-tunnel)). Without a terminal it uses `full`, as before.
+- `add` asks whether the user gets a full or split tunnel, or takes `--tunnel full|split` (see [Full and split tunnel](#full-and-split-tunnel)). Without a terminal it uses `full`, as before. Split tunnel profiles leave the device's DNS alone unless encrypted DNS is on.
 - `add` asks whether other clients can reach the new device, or takes `--reachable yes|no`. Without a terminal it uses `no`. The server now rejects traffic between clients otherwise (see [Upgrading](#upgrading)).
 - `uninstall` command.
 - `encrypted-dns on` sets the resolver up again when it is not running. Before, a resolver failure during `install --encrypted-dns` could only be fixed by turning it off and on.

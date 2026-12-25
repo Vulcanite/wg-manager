@@ -634,12 +634,20 @@ client_allowed_ips() {
     esac
 }
 
+# The DNS servers for a profile with these AllowedIPs, or nothing to leave the device's
+# own DNS alone. A split tunnel only gets a resolver that is inside the tunnel.
+client_dns() {
+    if [[ $1 == *0.0.0.0/0* || $WG_DNS == "${WG_SERVER_ADDRESS%/*}" ]]; then
+        printf '%s\n' "$WG_DNS"
+    fi
+}
+
 cmd_add() {
     require_root
     load_state
     acquire_lock
 
-    local username="" tunnel="" reachable="" allowed_ips
+    local username="" tunnel="" reachable="" allowed_ips dns dns_line=""
     while (( $# )); do
         case $1 in
             --tunnel)
@@ -676,6 +684,10 @@ cmd_add() {
     fi
     tunnel=${tunnel:-full}
     allowed_ips=$(client_allowed_ips "$tunnel")
+    dns=$(client_dns "$allowed_ips")
+    if [[ -n $dns ]]; then
+        dns_line=$'\n'"DNS = $dns"
+    fi
 
     if [[ -z $reachable && -t 0 ]]; then
         read -r -p "Can other VPN clients connect to this device? yes or no [no]: " reachable
@@ -704,8 +716,7 @@ cmd_add() {
     cat > "$user_dir/${username}.conf" <<CLIENT
 [Interface]
 PrivateKey = $private_key
-Address = $ip/32
-DNS = $WG_DNS
+Address = $ip/32$dns_line
 
 [Peer]
 PublicKey = $server_public
@@ -1001,30 +1012,38 @@ cmd_dns() {
     set_client_dns "$dns"
 }
 
-# Saves the DNS setting and rewrites the DNS line of every client profile.
+# Saves the DNS setting and rewrites the DNS line of every client profile (see client_dns).
 set_client_dns() {
     WG_DNS=$1
     write_state
 
-    local user_dir username config tmp count=0
+    local user_dir username config tmp dns count=0 own_dns=0
     for user_dir in "$USERS_DIR"/*; do
         [[ -d $user_dir ]] || continue
         username=${user_dir##*/}
         config="$user_dir/${username}.conf"
         [[ -r $config ]] || continue
+        dns=$(client_dns "$(grep '^AllowedIPs' "$config")")
         tmp=$(mktemp "$user_dir/.config.XXXXXX")
-        awk -v dns="$WG_DNS" '
-            /^DNS[[:space:]]*=/ { if (!done) print "DNS = " dns; done=1; next }
-            /^\[Peer\]/ && !done { print "DNS = " dns; print ""; done=1 }
+        awk -v dns="$dns" '
+            /^DNS[[:space:]]*=/ { if (dns != "" && !done) print "DNS = " dns; done=1; next }
+            /^\[Peer\]/ && dns != "" && !done { print "DNS = " dns; print ""; done=1 }
             { print }
         ' "$config" > "$tmp"
         chmod 600 "$tmp"
         mv -f "$tmp" "$config"
         generate_qr_png "$username"
-        count=$(( count + 1 ))
+        if [[ -n $dns ]]; then
+            count=$(( count + 1 ))
+        else
+            own_dns=$(( own_dns + 1 ))
+        fi
     done
 
     info "Updated DNS to '$WG_DNS' in $count client profile(s)."
+    if (( own_dns )); then
+        info "$own_dns split tunnel profile(s) have no DNS line; those devices use their own DNS."
+    fi
     info "Existing devices must re-import the updated profile or change DNS locally before reconnecting."
 }
 

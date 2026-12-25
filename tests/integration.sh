@@ -80,24 +80,25 @@ check "add a full tunnel user"  "$WGM" add full --tunnel full
 check "add answers the prompts"  bash -c "printf 'split\nyes\n' | script -qec '$WGM add split' /dev/null"
 check "full client connects"    add_client full 1
 check "split client connects"   add_client split 2
-check "full client reaches the server"         ip netns exec wgt-full ping -c 2 -W 3 10.66.66.1
-check "split client reaches the server"        ip netns exec wgt-split ping -c 2 -W 3 10.66.66.1
+# -I sends through the tunnel; without it the host answers 10.66.66.1 over the veth link.
+check "full client reaches the server"         ip netns exec wgt-full ping -I full -c 2 -W 3 10.66.66.1
+check "split client reaches the server"        ip netns exec wgt-split ping -I split -c 2 -W 3 10.66.66.1
 check "full client sends internet traffic into the tunnel" route_dev full 1.1.1.1 full
 check "split client sends internet traffic direct"         route_dev split 1.1.1.1 eth0
 check "split client sends subnet traffic into the tunnel"  route_dev split 10.66.66.1 split
 check "full client reaches the internet"       ip netns exec wgt-full curl -sS -m 15 -o /dev/null https://1.1.1.1
 # full is not reachable, split is. FORWARD accepts by default here, so the block is the script's own.
-check     "a client reaches a reachable client"   ip netns exec wgt-full ping -c 2 -W 3 10.66.66.3
-check_not "a client cannot reach an unreachable one" ip netns exec wgt-split ping -c 2 -W 2 10.66.66.2
+check     "a client reaches a reachable client"   ip netns exec wgt-full ping -I full -c 2 -W 3 10.66.66.3
+check_not "a client cannot reach an unreachable one" ip netns exec wgt-split ping -I split -c 2 -W 2 10.66.66.2
 iptables -A FORWARD -j REJECT
-check     "reachable also works where FORWARD ends in REJECT" ip netns exec wgt-full ping -c 2 -W 3 10.66.66.3
+check     "reachable also works where FORWARD ends in REJECT" ip netns exec wgt-full ping -I full -c 2 -W 3 10.66.66.3
 iptables -D FORWARD -j REJECT
 "$WGM" list > "$TMP/last" 2>&1
 check "list shows both users as active"        test "$(grep -c ' active ' "$TMP/last")" -eq 2
 check "traffic"                                "$WGM" traffic
 check "traffic for one user"                   "$WGM" traffic full
 check "delete"                                 "$WGM" delete full
-check_not "deleted client is cut off"          ip netns exec wgt-full ping -c 1 -W 2 10.66.66.1
+check_not "deleted client is cut off"          ip netns exec wgt-full ping -I full -c 1 -W 2 10.66.66.1
 
 # --- upkeep
 iptables -D INPUT -p udp --dport 51820 -j ACCEPT
@@ -105,7 +106,10 @@ check_not "doctor notices a missing rule"      "$WGM" doctor
 check     "repair-network"                     "$WGM" repair-network
 check     "doctor passes after repair"         "$WGM" doctor
 check     "reachable survives the restart"     iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
+split_conf=/etc/wireguard/wg-manager/users/split/split.conf
+check     "split profile uses the encrypted resolver" grep -qx 'DNS = 10.66.66.1' "$split_conf"
 check     "encrypted-dns off"                  "$WGM" encrypted-dns off
+check_not "split profile now has no DNS line"  grep '^DNS' "$split_conf"
 check     "delete a reachable client"          "$WGM" delete split
 check_not "its address is closed again"        iptables -C FORWARD -i wg0 -o wg0 -d 10.66.66.3/32 -j ACCEPT
 check     "add a reachable user for uninstall" "$WGM" add last --reachable yes

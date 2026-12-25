@@ -167,6 +167,11 @@ sandbox 'cmd_add dave' >/dev/null
 expect_eq "add defaults to full without a terminal" "$(allowed dave)" "AllowedIPs = 0.0.0.0/0, ::/0"
 sandbox 'cmd_add --tunnel split erin' >/dev/null
 expect_eq "add --tunnel split" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
+dns_line() { grep '^DNS' "$TMP/base/users/$1/$1.conf"; }
+expect_eq "full tunnel profile has DNS"      "$(dns_line dave)" "DNS = 1.1.1.1"
+expect_eq "split tunnel profile has no DNS"  "$(dns_line erin)" ""
+expect_eq "split profile is otherwise intact" \
+    "$(sed -n '1p;3,5p' "$TMP/base/users/erin/erin.conf" | tr '\n' '|')" "[Interface]|Address = 10.66.66.3/32||[Peer]|"
 expect_eq "server side stays one address" "$(grep -c '^AllowedIPs = 10.66.66.3/32' "$TMP/server.conf")" "1"
 expect_fail "add rejects a bad tunnel type"  sandbox 'cmd_add frank --tunnel half'
 expect_fail "add rejects a missing value"    sandbox 'cmd_add frank --tunnel'
@@ -179,6 +184,11 @@ sed -i 's|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0|' "$TMP/base/users/dave/dave.conf
 expect_eq "qr keeps the IPv6 note for old profiles" "$(sandbox 'cmd_qr dave' | grep -c 'predates')" "1"
 sandbox 'cmd_dns 9.9.9.9' >/dev/null
 expect_eq "dns changes keep the split tunnel" "$(allowed erin)" "AllowedIPs = 10.66.66.0/24"
+expect_eq "dns updates full but not split"    "$(dns_line dave)|$(dns_line erin)" "DNS = 9.9.9.9|"
+sandbox 'cmd_dns 10.66.66.1' >/dev/null
+expect_eq "the tunnel's resolver goes to both" "$(dns_line dave)|$(dns_line erin)" "DNS = 10.66.66.1|DNS = 10.66.66.1"
+sandbox 'cmd_dns 9.9.9.9' >/dev/null
+expect_eq "leaving that resolver clears split" "$(dns_line dave)|$(dns_line erin)" "DNS = 9.9.9.9|"
 
 # dave has 10.66.66.2 and erin 10.66.66.3; neither was made reachable.
 hook_accepts() { grep '^PostUp' "$TMP/server.conf" | grep -c -- "-I FORWARD -i %i -o %i -d $1/32 -j ACCEPT"; }
